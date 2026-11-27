@@ -1,0 +1,85 @@
+# Pi Codex
+
+> Delegate tasks from [Pi](https://pi.dev) to OpenAI's [Codex CLI](https://github.com/openai/codex) (`codex`) over `app-server` — live streaming, `Esc` cancel, interactive approvals, and shared conversation context.
+
+[![CI](https://github.com/pi-contrib/pi-codex/actions/workflows/ci.yml/badge.svg)](https://github.com/pi-contrib/pi-codex/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/pi-contrib/pi-codex)](https://github.com/pi-contrib/pi-codex/releases/latest)
+[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
+
+## How it works
+
+Pi Codex connects Pi to your signed-in `codex` CLI over the built-in JSON-RPC v2 stdio protocol (`codex app-server --stdio`):
+
+- **`/codex <task>`** — Runs Codex directly from Pi inside a cancellable (`Esc`) live streaming panel showing phase, model & reasoning effort, elapsed time, live reasoning summaries, recent tool steps, and a live response tail. Completed results are saved silently as a Pi `CustomMessage` (`triggerTurn: false`) so your next message to Pi can reference Codex's output without burning an extra Pi turn.
+- **`/codex` menu** — Running `/codex` with no arguments opens an interactive menu to draft a multi-line task, switch models from the live `model/list` catalog, switch reasoning effort (`low` / `medium` / `high` / `xhigh`), toggle **Permissions: Ask / Read-only**, or reset the active session.
+- **`codex` tool** — Lets Pi's active model delegate to Codex sequentially when you explicitly ask it to (e.g., *"Ask Codex to review `src/auth.ts`"*), with optional single-turn `model`, `effort`, `readOnly`, and `newSession` overrides and `Ctrl+O` expanding the full step log and Markdown output.
+- **Warm ephemeral thread** — Reuses a lazy, session-scoped `codex app-server` thread (`ephemeral: true`, keeping `codex resume` uncluttered) across follow-up turns in the same Pi session, and resets automatically on `/new`, `/fork`, `/resume`, `/reload`, `/tree` branch switches, or exit.
+
+> **Scope note:** Pi Codex is an explicit co-agent delegation extension, not a native `/model` provider. Codex retains its own agent loop, sandbox, and tools over `codex app-server`. See the [UX & Architecture Spec](docs/spec.md).
+
+## Requirements
+
+- Pi 1.6.1 or newer; Node.js 22+
+- The official [Codex CLI (`codex`)](https://github.com/openai/codex) on `PATH`, signed in outside Pi:
+
+```sh
+codex --version
+codex login
+```
+
+The extension never installs `codex`, asks for an API key, reads private CLI credential files, or writes persistent policy rules into `~/.codex`.
+
+## Installation
+
+Install the latest code from GitHub without a registry login:
+
+```sh
+pi install git:github.com/pi-contrib/pi-codex
+```
+
+Or, after configuring npm authentication for `npm.pkg.github.com` and the `@pi-contrib` scope, install the latest release from GitHub Packages:
+
+```sh
+pi install npm:@pi-contrib/pi-codex
+```
+
+For a reproducible install, append a release tag (for GitHub) or a version (for npm). Restart Pi or run `/reload`.
+
+## Usage
+
+```text
+/codex Review the current project and report the three most important issues.
+/codex
+```
+
+- When Codex requests approval to run a command, apply a file patch, or escalate permissions, Pi pauses the 5-minute turn deadline and shows the action details (command / shortened file paths / diff summary) with ephemeral choices (`Allow once`, `Allow for session`, `Decline`, `Cancel turn`). Pressing `Esc` declines that action so Codex can adapt without aborting the turn.
+- Toggle **Permissions: Read-only** in the `/codex` menu (or pass `readOnly: true` in the `codex` tool) to enforce an offline read-only sandbox and auto-decline approval prompts during unattended reviews.
+- In non-interactive modes (`print`, `json`), approval requests are always declined under an offline read-only sandbox. The extension never exposes `danger-full-access`.
+
+## Development
+
+Use Node.js 22 locally or enter the Nix dev shell with `nix develop`:
+
+```sh
+npm ci --ignore-scripts
+npm run check
+npm run lint
+npm test
+npm pack --dry-run
+nix flake check
+pi -e ./src/index.ts
+```
+
+Run `npm run format` to apply Biome formatting, import sorting, and safe lint fixes. Automated tests use a mock stdio `codex app-server` and never require a signed-in `codex`.
+
+Optional real smoke test in a disposable workspace with a signed-in `codex`:
+
+```text
+/codex Reply with exactly: Codex app-server smoke test passed.
+```
+
+Release Please opens release PRs from conventional commits on `main`. Merging one updates the manifest and changelog, tags `vX.Y.Z`, creates a GitHub Release, and publishes `@pi-contrib/pi-codex` to GitHub Packages after CI passes. Configure Actions to create pull requests and allow `GITHUB_TOKEN` package publication in the organization.
+
+## License
+
+MIT.

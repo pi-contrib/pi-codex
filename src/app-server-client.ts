@@ -1,0 +1,1505 @@
+import { type ChildProcessWithoutNullStreams, spawn } from "node:child_process";
+import { relative } from "node:path";
+import { createInterface, type Interface } from "node:readline";
+
+const DEFAULT_STARTUP_TIMEOUT_MS = 15_000;
+const DEFAULT_TURN_TIMEOUT_MS = 5 * 60_000;
+const DEFAULT_CANCEL_GRACE_MS = 2_000;
+const TERM_GRACE_MS = 1_000;
+const KILL_GRACE_MS = 2_000;
+const MAX_MODEL_PAGES = 10;
+export const MAX_OUTPUT_CHARS = 200_000;
+const STREAM_PREVIEW_CHARS = 1_200;
+
+/** Redact obvious credential shapes before showing any upstream text. */
+export function sanitizeExcerpt(message: string, maxLength = 120): string {
+  const redacted = message
+    .replace(/sk-[A-Za-z0-9_-]{10,}/g, "sk-<redacted>")
+    .replace(/ya29\.[A-Za-z0-9._-]+/g, "ya29.<redacted>")
+    .replace(/Bearer\s+[A-Za-z0-9._-]+/gi, "Bearer <redacted>")
+    .replace(/oauth[^\s]*token[^\s]*/gi, "<redacted>");
+  const oneLine = redacted.replace(/\s+/g, " ").trim();
+  return oneLine.length > maxLength
+    ? `${oneLine.slice(0, Math.max(0, maxLength - 3))}...`
+    : oneLine;
+}
+
+function isAuthMessage(message: string): boolean {
+  return /authentication required|not logged in|unauthenticated|unauthorized|sign in required|login required|missing.*api.?key/i.test(
+    message.trim(),
+  );
+}
+
+type JsonRpcMessage = Record<string, unknown>;
+
+export type CodexReasoningEffortOption = {
+  effort: string;
+  description: string;
+};
+
+export type CodexModelInfo = {
+  id: string;
+  model: string;
+  displayName: string;
+  isDefault: boolean;
+  defaultReasoningEffort?: string;
+  supportedReasoningEfforts: CodexReasoningEffortOption[];
+};
+
+export type FileUpdateChange = {
+  path: string;
+  kind?: string | { type?: string; move_path?: string | null };
+  diff?: string;
+};
+
+export type PermissionProfile = {
+  network?: { enabled?: boolean | null } | null;
+  fileSystem?: {
+    read?: string[] | null;
+    write?: string[] | null;
+  } | null;
+};
+
+export type ApprovalRequest =
+  | {
+      kind: "commandExecution";
+      itemId: string;
+      command?: string | null;
+      cwd?: string | null;
+      reason?: string | null;
+      networkHost?: string | null;
+    }
+  | {
+      kind: "fileChange";
+      itemId: string;
+      reason?: string | null;
+      grantRoot?: string | null;
+      changes: FileUpdateChange[];
+    }
+  | {
+      kind: "permissions";
+      itemId: string;
+      cwd?: string | null;
+      reason?: string | null;
+      permissions: PermissionProfile;
+    };
+
+export type ApprovalDecision =
+  | "accept"
+  | "acceptForSession"
+  | "decline"
+  | "cancel";
+
+export type ApprovalHandler = (
+  request: ApprovalRequest,
+) => Promise<ApprovalDecision>;
+
+export type DelegationPhase =
+  | "starting"
+  | "thinking"
+  | "message"
+  | "tool"
+  | "permission"
+  | "cancelling"
+  | "finished";
+
+export type DelegationActivity = {
+  phase: DelegationPhase;
+  text: string;
+  model?: string;
+  effort?: string;
+  activities: string[];
+  preview?: string;
+};
+
+export type DelegationResult = {
+  text: string;
+  status: string;
+  model?: string;
+  modelId?: string;
+  effort?: string;
+  activities: string[];
+  durationMs: number;
+};
+
+export type ActivityHandler = (activity: DelegationActivity) => void;
+
+export type CodexAppServerSessionOptions = {
+  command?: string;
+  args?: string[];
+  startupTimeoutMs?: number;
+  turnTimeoutMs?: number;
+  cancelGraceMs?: number;
+};
+
+export type RunTurnOptions = {
+  model?: string;
+  effort?: string;
+  readOnly?: boolean;
+  signal?: AbortSignal;
+  onApproval: ApprovalHandler;
+  onActivity?: ActivityHandler;
+};
+
+export function formatTurnStatus(status: string): string {
+  switch (status) {
+    case "completed":
+      return "Turn ended normally";
+    case "interrupted":
+      return "Turn was cancelled";
+    case "failed":
+      return "Turn failed";
+    default:
+      return "Unknown turn status";
+  }
+}
+
+function shortenPath(filePath: string, cwd: string): string {
+  const rel = relative(cwd, filePath);
+  if (rel && !rel.startsWith("..") && !rel.startsWith("/")) return rel;
+  return filePath;
+}
+
+function summarizeDiffCounts(diff: string | undefined): string | undefined {
+  if (!diff) return undefined;
+  let added = 0;
+  let removed = 0;
+  for (const line of diff.split("\n")) {
+    if (line.startsWith("+++") || line.startsWith("---")) continue;
+    if (line.startsWith("+")) added += 1;
+    else if (line.startsWith("-")) removed += 1;
+  }
+  if (added === 0 && removed === 0) return undefined;
+  return `+${added} -${removed}`;
+}
+
+function formatFileChangesSummary(
+  changes: FileUpdateChange[],
+  cwd: string,
+): string | undefined {
+  if (changes.length === 0) return undefined;
+  const parts = changes.slice(0, 3).map((change) => {
+    const shortPath = shortenPath(change.path, cwd);
+    const counts = summarizeDiffCounts(change.diff);
+    return counts ? `${shortPath} (${counts})` : shortPath;
+  });
+  if (changes.length > 3) {
+    parts.push(`+${changes.length - 3} more`);
+  }
+  return parts.join(", ");
+}
+
+/** Extract a human-readable title and action detail from a Codex approval request. */
+export function formatApprovalDetails(
+  request: ApprovalRequest,
+  cwd: string,
+): { title: string; detail?: string } {
+  if (request.kind === "commandExecution") {
+    const title = request.networkHost
+      ? `Allow network access (${sanitizeExcerpt(request.networkHost, 64)})`
+      : "Run shell command";
+    const details: string[] = [];
+    if (request.command?.trim()) {
+      details.push(`$ ${sanitizeExcerpt(request.command, 140)}`);
+    }
+    if (request.cwd?.trim() && request.cwd !== cwd) {
+      details.push(`in ${shortenPath(request.cwd, cwd)}`);
+    }
+    if (request.reason?.trim()) {
+      details.push(sanitizeExcerpt(request.reason, 120));
+    }
+    return {
+      title,
+      detail:
+        details.length > 0
+          ? sanitizeExcerpt(details.join(" · "), 180)
+          : undefined,
+    };
+  }
+
+  if (request.kind === "fileChange") {
+    const title = "Apply file changes";
+    const details: string[] = [];
+    const changesSummary = formatFileChangesSummary(request.changes, cwd);
+    if (changesSummary) {
+      details.push(changesSummary);
+    }
+    if (request.grantRoot?.trim()) {
+      details.push(`root: ${shortenPath(request.grantRoot, cwd)}`);
+    }
+    if (request.reason?.trim()) {
+      details.push(sanitizeExcerpt(request.reason, 120));
+    }
+    return {
+      title,
+      detail:
+        details.length > 0
+          ? sanitizeExcerpt(details.join(" · "), 180)
+          : undefined,
+    };
+  }
+
+  const title = "Grant additional permissions";
+  const details: string[] = [];
+  if (request.permissions.network?.enabled) {
+    details.push("network access");
+  }
+  const writePaths = request.permissions.fileSystem?.write ?? [];
+  if (writePaths.length > 0) {
+    details.push(
+      `write: ${writePaths
+        .slice(0, 3)
+        .map((p) => shortenPath(p, cwd))
+        .join(", ")}`,
+    );
+  }
+  const readPaths = request.permissions.fileSystem?.read ?? [];
+  if (readPaths.length > 0) {
+    details.push(
+      `read: ${readPaths
+        .slice(0, 3)
+        .map((p) => shortenPath(p, cwd))
+        .join(", ")}`,
+    );
+  }
+  if (request.reason?.trim()) {
+    details.push(sanitizeExcerpt(request.reason, 120));
+  }
+  return {
+    title,
+    detail:
+      details.length > 0
+        ? sanitizeExcerpt(details.join(" · "), 180)
+        : undefined,
+  };
+}
+
+function extractReasoningHeadline(raw: string): string | undefined {
+  const cleaned = raw
+    .replace(/\r/g, "")
+    .split("\n")
+    .map((line) =>
+      line
+        .replace(/^\s*#+\s*/, "")
+        .replace(/\*\*/g, "")
+        .trim(),
+    )
+    .find((line) => line.length > 0);
+  if (!cleaned) return undefined;
+  return sanitizeExcerpt(cleaned, 72);
+}
+
+export class CodexAppServerError extends Error {
+  readonly cancelled: boolean;
+
+  constructor(message: string, options?: { cancelled?: boolean }) {
+    super(message);
+    this.name = "CodexAppServerError";
+    this.cancelled = options?.cancelled ?? false;
+  }
+}
+
+function errorMessage(error: unknown): string {
+  return error instanceof Error
+    ? error.message
+    : "Unknown Codex app-server failure";
+}
+
+function safeError(message: string): CodexAppServerError {
+  if (/ENOENT|spawn/i.test(message)) {
+    return new CodexAppServerError(
+      "Codex CLI (codex) was not found on PATH. Install it via 'npm install -g @openai/codex' and run 'codex login'.",
+    );
+  }
+  if (isAuthMessage(message)) {
+    return new CodexAppServerError(
+      "Codex sign-in required. Run 'codex login' in your terminal (or set OPENAI_API_KEY), then retry.",
+    );
+  }
+  return new CodexAppServerError(
+    `Codex app-server failed: ${sanitizeExcerpt(message)}`,
+  );
+}
+
+type PendingRequest = {
+  resolve: (value: JsonRpcMessage) => void;
+  reject: (error: Error) => void;
+  timer?: NodeJS.Timeout;
+  method: string;
+};
+
+type ActiveTurnWaiter = {
+  turnId?: string;
+  resolve: (turn: TurnPayload) => void;
+  reject: (error: Error) => void;
+  timer?: NodeJS.Timeout;
+  remainingMs: number;
+  timerStartedAt: number;
+};
+
+type TurnErrorPayload = {
+  message?: string;
+  codexErrorInfo?: unknown;
+  additionalDetails?: string | null;
+};
+
+type TurnPayload = {
+  id: string;
+  status: string;
+  error?: TurnErrorPayload | null;
+  durationMs?: number | null;
+};
+
+type WireModel = {
+  id?: string;
+  model?: string;
+  displayName?: string;
+  hidden?: boolean;
+  isDefault?: boolean;
+  defaultReasoningEffort?: string;
+  supportedReasoningEfforts?: Array<{
+    reasoningEffort?: string;
+    description?: string;
+  }>;
+};
+
+type WireThreadStartResult = {
+  thread?: { id?: string };
+  model?: string;
+  reasoningEffort?: string | null;
+  sandbox?: Record<string, unknown>;
+};
+
+type TrackedAgentMessage = {
+  text: string;
+  phase: string | null;
+  truncated: boolean;
+};
+
+export class CodexAppServerSession {
+  private readonly cwd: string;
+  private readonly command: string;
+  private readonly args: string[];
+  private readonly startupTimeoutMs: number;
+  private readonly turnTimeoutMs: number;
+  private readonly cancelGraceMs: number;
+
+  private child: ChildProcessWithoutNullStreams | undefined;
+  private lines: Interface | undefined;
+  private exitPromise: Promise<void> | undefined;
+  private closed = false;
+  private nextId = 1;
+  private readonly pending = new Map<number, PendingRequest>();
+
+  private threadId: string | undefined;
+  private baselineSandboxPolicy: Record<string, unknown> | undefined;
+  private defaultModelId: string | undefined;
+  private defaultEffort: string | undefined;
+  private availableModels: CodexModelInfo[] = [];
+
+  // Active turn state
+  private turnActive = false;
+  private activeTurnWaiter: ActiveTurnWaiter | undefined;
+  private activeModelLabel: string | undefined;
+  private activeEffort: string | undefined;
+  private currentApprovalHandler: ApprovalHandler | undefined;
+  private currentActivityHandler: ActivityHandler | undefined;
+  private currentCancelCallback: (() => void) | undefined;
+
+  private activities: string[] = [];
+  private readonly agentMessages = new Map<string, TrackedAgentMessage>();
+  private readonly finalAnswerTexts: string[] = [];
+  private lastAgentMessageText = "";
+  private activePreviewText = "";
+  private readonly fileChangeItems = new Map<string, FileUpdateChange[]>();
+  private readonly reasoningStartTimes = new Map<string, number>();
+  private readonly reasoningSummaries = new Map<string, string>();
+  private readonly finalizedItems = new Set<string>();
+  private approvalDepth = 0;
+
+  constructor(cwd: string, options: CodexAppServerSessionOptions = {}) {
+    this.cwd = cwd;
+    this.command = options.command ?? "codex";
+    this.args = options.args ?? ["app-server", "--stdio"];
+    this.startupTimeoutMs =
+      options.startupTimeoutMs ?? DEFAULT_STARTUP_TIMEOUT_MS;
+    this.turnTimeoutMs = options.turnTimeoutMs ?? DEFAULT_TURN_TIMEOUT_MS;
+    this.cancelGraceMs = options.cancelGraceMs ?? DEFAULT_CANCEL_GRACE_MS;
+  }
+
+  isActive(): boolean {
+    return (
+      !this.closed &&
+      this.child !== undefined &&
+      this.child.exitCode === null &&
+      this.threadId !== undefined
+    );
+  }
+
+  isRunningTurn(): boolean {
+    return this.turnActive;
+  }
+
+  getDefaultModelId(): string | undefined {
+    return this.defaultModelId;
+  }
+
+  getDefaultEffort(): string | undefined {
+    return this.defaultEffort;
+  }
+
+  getAvailableModels(): CodexModelInfo[] {
+    return [...this.availableModels];
+  }
+
+  findModel(modelId: string | undefined): CodexModelInfo | undefined {
+    if (!modelId) return undefined;
+    return this.availableModels.find(
+      (entry) => entry.model === modelId || entry.id === modelId,
+    );
+  }
+
+  getModelDisplayName(modelId: string | undefined): string | undefined {
+    if (!modelId) return undefined;
+    return this.findModel(modelId)?.displayName ?? modelId;
+  }
+
+  async ensureConnected(
+    onActivity?: ActivityHandler,
+    signal?: AbortSignal,
+  ): Promise<void> {
+    if (this.isActive()) return;
+    if (signal?.aborted) {
+      throw new CodexAppServerError("Codex delegation was cancelled.", {
+        cancelled: true,
+      });
+    }
+
+    if (this.child || this.closed) {
+      await this.close();
+      this.closed = false;
+    }
+
+    const previousHandler = this.currentActivityHandler;
+    if (onActivity) this.currentActivityHandler = onActivity;
+    this.emit("starting", "Starting Codex app-server");
+
+    const onAbort = () => {
+      void this.close();
+    };
+    signal?.addEventListener("abort", onAbort, { once: true });
+
+    try {
+      this.startProcess();
+      const initialized = await this.request(
+        "initialize",
+        {
+          clientInfo: { name: "pi-codex", version: "0.1.0" },
+          capabilities: {
+            experimentalApi: false,
+            requestAttestation: false,
+          },
+        },
+        this.startupTimeoutMs,
+      );
+      if (initialized.error) {
+        throw this.remoteError(initialized.error);
+      }
+
+      this.notify("initialized", {});
+
+      await this.loadModels();
+
+      const started = await this.request(
+        "thread/start",
+        {
+          cwd: this.cwd,
+          ephemeral: true,
+          approvalPolicy: "on-request",
+          approvalsReviewer: "user",
+          sandbox: "workspace-write",
+        },
+        this.startupTimeoutMs,
+      );
+      if (started.error) throw this.remoteError(started.error);
+
+      const result = started.result as WireThreadStartResult | undefined;
+      if (!result?.thread?.id) {
+        throw new CodexAppServerError(
+          "Codex app-server did not return a thread ID.",
+        );
+      }
+      this.threadId = result.thread.id;
+      this.baselineSandboxPolicy = result.sandbox;
+      this.defaultModelId =
+        result.model ??
+        this.availableModels.find((m) => m.isDefault)?.model ??
+        this.availableModels[0]?.model;
+      this.defaultEffort =
+        result.reasoningEffort ??
+        this.findModel(this.defaultModelId)?.defaultReasoningEffort;
+    } catch (error) {
+      await this.close();
+      if (signal?.aborted) {
+        throw new CodexAppServerError("Codex delegation was cancelled.", {
+          cancelled: true,
+        });
+      }
+      if (error instanceof CodexAppServerError) throw error;
+      throw safeError(errorMessage(error));
+    } finally {
+      signal?.removeEventListener("abort", onAbort);
+      if (onActivity) this.currentActivityHandler = previousHandler;
+    }
+  }
+
+  async runTurn(
+    task: string,
+    options: RunTurnOptions,
+  ): Promise<DelegationResult> {
+    if (this.turnActive) {
+      throw new CodexAppServerError("A Codex delegation is already running.");
+    }
+    if (options.signal?.aborted) {
+      throw new CodexAppServerError("Codex delegation was cancelled.", {
+        cancelled: true,
+      });
+    }
+
+    const startedAt = Date.now();
+    this.turnActive = true;
+    this.currentApprovalHandler = options.onApproval;
+    this.currentActivityHandler = options.onActivity;
+    this.activities = [];
+    this.agentMessages.clear();
+    this.finalAnswerTexts.length = 0;
+    this.lastAgentMessageText = "";
+    this.activePreviewText = "";
+    this.fileChangeItems.clear();
+    this.reasoningStartTimes.clear();
+    this.reasoningSummaries.clear();
+    this.finalizedItems.clear();
+    this.approvalDepth = 0;
+
+    let cancelGraceTimer: NodeJS.Timeout | undefined;
+    let cancelRequested = false;
+
+    const triggerInterrupt = () => {
+      if (cancelRequested) return;
+      cancelRequested = true;
+      this.emit("cancelling", "Cancelling");
+      const turnId = this.activeTurnWaiter?.turnId;
+      if (this.threadId && turnId) {
+        void this.request(
+          "turn/interrupt",
+          { threadId: this.threadId, turnId },
+          this.cancelGraceMs,
+        ).catch(() => {});
+      }
+      cancelGraceTimer = setTimeout(() => {
+        void this.close();
+      }, this.cancelGraceMs);
+      cancelGraceTimer.unref();
+    };
+
+    this.currentCancelCallback = triggerInterrupt;
+    options.signal?.addEventListener("abort", triggerInterrupt, { once: true });
+
+    try {
+      await this.ensureConnected(options.onActivity, options.signal);
+      if (!this.threadId) {
+        throw new CodexAppServerError("Codex thread is not initialized.");
+      }
+
+      const effectiveModelId = options.model ?? this.defaultModelId;
+      const modelInfo = this.findModel(effectiveModelId);
+      const effectiveEffort =
+        options.effort ??
+        (effectiveModelId === this.defaultModelId
+          ? this.defaultEffort
+          : undefined) ??
+        modelInfo?.defaultReasoningEffort;
+
+      this.activeModelLabel =
+        modelInfo?.displayName ?? effectiveModelId ?? this.defaultModelId;
+      this.activeEffort = effectiveEffort;
+
+      const sandboxPolicy: Record<string, unknown> = options.readOnly
+        ? { type: "readOnly", networkAccess: false }
+        : (this.baselineSandboxPolicy ?? {
+            type: "workspaceWrite",
+            writableRoots: [this.cwd],
+            networkAccess: false,
+            excludeTmpdirEnvVar: false,
+            excludeSlashTmp: false,
+          });
+
+      this.emit("thinking", "Thinking");
+
+      const turnCompletedPromise = this.createTurnWaiter();
+
+      const started = await this.request(
+        "turn/start",
+        {
+          threadId: this.threadId,
+          input: [{ type: "text", text: task }],
+          model: effectiveModelId ?? null,
+          effort: effectiveEffort ?? null,
+          approvalPolicy: "on-request",
+          approvalsReviewer: "user",
+          sandboxPolicy,
+        },
+        this.startupTimeoutMs,
+      );
+      if (started.error) {
+        this.clearTurnWaiter();
+        throw this.remoteError(started.error);
+      }
+
+      const startedTurn = (started.result as { turn?: { id?: string } })?.turn;
+      if (startedTurn?.id && this.activeTurnWaiter) {
+        this.activeTurnWaiter.turnId = startedTurn.id;
+      }
+
+      if (cancelRequested && this.threadId && startedTurn?.id) {
+        void this.request(
+          "turn/interrupt",
+          { threadId: this.threadId, turnId: startedTurn.id },
+          this.cancelGraceMs,
+        ).catch(() => {});
+      }
+
+      const completedTurn = await turnCompletedPromise;
+      if (cancelGraceTimer !== undefined) {
+        clearTimeout(cancelGraceTimer);
+        cancelGraceTimer = undefined;
+      }
+
+      if (
+        cancelRequested ||
+        options.signal?.aborted ||
+        completedTurn.status === "interrupted"
+      ) {
+        throw new CodexAppServerError("Codex delegation was cancelled.", {
+          cancelled: true,
+        });
+      }
+
+      if (completedTurn.status === "failed") {
+        throw this.turnError(completedTurn.error);
+      }
+
+      this.emit("finished", formatTurnStatus(completedTurn.status));
+
+      const rawText =
+        this.finalAnswerTexts.length > 0
+          ? this.finalAnswerTexts.join("\n\n").trim()
+          : this.lastAgentMessageText.trim();
+      const anyTruncated = [...this.agentMessages.values()].some(
+        (m) => m.truncated,
+      );
+      const text = anyTruncated
+        ? `${rawText}\n\n[Codex response truncated at ${MAX_OUTPUT_CHARS} characters]`
+        : rawText;
+
+      return {
+        text,
+        status: completedTurn.status,
+        model: this.activeModelLabel,
+        modelId: effectiveModelId,
+        effort: this.activeEffort,
+        activities: [...this.activities],
+        durationMs: completedTurn.durationMs ?? Date.now() - startedAt,
+      };
+    } catch (error) {
+      if (cancelGraceTimer !== undefined) {
+        clearTimeout(cancelGraceTimer);
+        cancelGraceTimer = undefined;
+      }
+      this.clearTurnWaiter();
+      if (cancelRequested || options.signal?.aborted) {
+        throw new CodexAppServerError("Codex delegation was cancelled.", {
+          cancelled: true,
+        });
+      }
+      if (error instanceof CodexAppServerError) throw error;
+      throw safeError(errorMessage(error));
+    } finally {
+      options.signal?.removeEventListener("abort", triggerInterrupt);
+      if (cancelGraceTimer !== undefined) clearTimeout(cancelGraceTimer);
+      this.clearTurnWaiter();
+      this.turnActive = false;
+      this.currentApprovalHandler = undefined;
+      this.currentActivityHandler = undefined;
+      this.currentCancelCallback = undefined;
+      this.approvalDepth = 0;
+    }
+  }
+
+  async close(): Promise<void> {
+    if (this.closed && !this.child) return;
+    this.closed = true;
+
+    const closeErr = new CodexAppServerError("Codex app-server closed.");
+    for (const waiter of this.pending.values()) {
+      if (waiter.timer !== undefined) clearTimeout(waiter.timer);
+      waiter.reject(closeErr);
+    }
+    this.pending.clear();
+
+    if (this.activeTurnWaiter) {
+      const waiter = this.activeTurnWaiter;
+      this.clearTurnWaiter();
+      waiter.reject(closeErr);
+    }
+
+    const child = this.child;
+    const exitPromise = this.exitPromise;
+    this.child = undefined;
+    this.exitPromise = undefined;
+    this.threadId = undefined;
+    this.baselineSandboxPolicy = undefined;
+    this.lines?.close();
+    this.lines = undefined;
+
+    if (!child || child.exitCode !== null) return;
+
+    this.killChild(child, "SIGTERM");
+    await this.waitForExit(exitPromise, TERM_GRACE_MS);
+
+    if (child.exitCode === null) {
+      this.killChild(child, "SIGKILL");
+      await this.waitForExit(exitPromise, KILL_GRACE_MS);
+    }
+  }
+
+  private async loadModels(): Promise<void> {
+    const collected = new Map<string, CodexModelInfo>();
+    let cursor: string | null = null;
+    for (let page = 0; page < MAX_MODEL_PAGES; page += 1) {
+      const response = await this.request(
+        "model/list",
+        {
+          includeHidden: false,
+          ...(cursor ? { cursor } : {}),
+        },
+        this.startupTimeoutMs,
+      );
+      if (response.error) throw this.remoteError(response.error);
+      const result = response.result as
+        | { data?: WireModel[]; nextCursor?: string | null }
+        | undefined;
+      for (const item of result?.data ?? []) {
+        if (item.hidden) continue;
+        const model = item.model ?? item.id;
+        if (!model) continue;
+        const efforts: CodexReasoningEffortOption[] = (
+          item.supportedReasoningEfforts ?? []
+        )
+          .filter(
+            (opt): opt is { reasoningEffort: string; description?: string } =>
+              typeof opt.reasoningEffort === "string" &&
+              opt.reasoningEffort.length > 0,
+          )
+          .map((opt) => ({
+            effort: opt.reasoningEffort,
+            description: opt.description ?? "",
+          }));
+        collected.set(model, {
+          id: item.id ?? model,
+          model,
+          displayName: item.displayName ?? model,
+          isDefault: Boolean(item.isDefault),
+          defaultReasoningEffort: item.defaultReasoningEffort,
+          supportedReasoningEfforts: efforts,
+        });
+      }
+      cursor = result?.nextCursor ?? null;
+      if (!cursor) break;
+    }
+    this.availableModels = [...collected.values()];
+  }
+
+  private createTurnWaiter(): Promise<TurnPayload> {
+    return new Promise<TurnPayload>((resolve, reject) => {
+      const waiter: ActiveTurnWaiter = {
+        resolve,
+        reject,
+        remainingMs: this.turnTimeoutMs,
+        timerStartedAt: Date.now(),
+      };
+      waiter.timer = setTimeout(() => {
+        if (this.activeTurnWaiter === waiter) {
+          this.activeTurnWaiter = undefined;
+        }
+        reject(new CodexAppServerError("Codex turn timed out."));
+      }, this.turnTimeoutMs);
+      waiter.timer.unref();
+      this.activeTurnWaiter = waiter;
+    });
+  }
+
+  private clearTurnWaiter(): void {
+    const waiter = this.activeTurnWaiter;
+    if (!waiter) return;
+    if (waiter.timer !== undefined) clearTimeout(waiter.timer);
+    this.activeTurnWaiter = undefined;
+  }
+
+  private pauseTurnTimer(): void {
+    this.approvalDepth += 1;
+    if (this.approvalDepth !== 1) return;
+    const waiter = this.activeTurnWaiter;
+    if (!waiter || waiter.timer === undefined) return;
+    clearTimeout(waiter.timer);
+    waiter.timer = undefined;
+    const elapsed = Date.now() - waiter.timerStartedAt;
+    waiter.remainingMs = Math.max(1_000, waiter.remainingMs - elapsed);
+  }
+
+  private resumeTurnTimer(): void {
+    this.approvalDepth = Math.max(0, this.approvalDepth - 1);
+    if (this.approvalDepth !== 0) return;
+    const waiter = this.activeTurnWaiter;
+    if (!waiter || waiter.timer !== undefined) return;
+    waiter.timerStartedAt = Date.now();
+    waiter.timer = setTimeout(() => {
+      if (this.activeTurnWaiter === waiter) {
+        this.activeTurnWaiter = undefined;
+      }
+      waiter.reject(new CodexAppServerError("Codex turn timed out."));
+    }, waiter.remainingMs);
+    waiter.timer.unref();
+  }
+
+  private startProcess(): void {
+    if (this.child) return;
+    let child: ChildProcessWithoutNullStreams;
+    try {
+      child = spawn(this.command, this.args, {
+        cwd: this.cwd,
+        stdio: ["pipe", "pipe", "pipe"],
+        detached: process.platform !== "win32",
+        windowsHide: true,
+        env: { ...process.env },
+      });
+    } catch (error) {
+      throw safeError(errorMessage(error));
+    }
+
+    this.child = child;
+    this.exitPromise = new Promise<void>((resolve) => {
+      child.once("exit", () => resolve());
+      child.once("error", () => resolve());
+    });
+
+    // Drain stderr so child never blocks on a full pipe buffer.
+    child.stderr.resume();
+
+    this.lines = createInterface({ input: child.stdout });
+    this.lines.on("line", (line) => this.receive(line));
+    child.on("error", (error) => {
+      this.threadId = undefined;
+      this.failAll(safeError(error.message));
+    });
+    child.on("close", () => {
+      this.threadId = undefined;
+      this.child = undefined;
+      this.failAll(
+        new CodexAppServerError(
+          "Codex app-server process exited unexpectedly.",
+        ),
+      );
+    });
+  }
+
+  private receive(line: string): void {
+    if (!line.trim()) return;
+    let message: JsonRpcMessage;
+    try {
+      const parsed: unknown = JSON.parse(line);
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+        return;
+      }
+      message = parsed as JsonRpcMessage;
+    } catch {
+      this.failAll(
+        new CodexAppServerError("Codex app-server sent malformed JSON."),
+      );
+      return;
+    }
+
+    // Response to a client-initiated request
+    if (
+      typeof message.id === "number" &&
+      ("result" in message || "error" in message) &&
+      typeof message.method !== "string"
+    ) {
+      const waiter = this.pending.get(message.id);
+      if (!waiter) return;
+      this.pending.delete(message.id);
+      if (waiter.timer !== undefined) clearTimeout(waiter.timer);
+      waiter.resolve(message);
+      return;
+    }
+
+    // Server-initiated request (has both method and id)
+    if (
+      typeof message.method === "string" &&
+      (typeof message.id === "number" || typeof message.id === "string")
+    ) {
+      void this.handleServerRequest(message.id, message.method, message.params);
+      return;
+    }
+
+    // Server notification
+    if (typeof message.method === "string") {
+      this.handleNotification(message.method, message.params);
+    }
+  }
+
+  private async handleServerRequest(
+    id: number | string,
+    method: string,
+    params: unknown,
+  ): Promise<void> {
+    const record =
+      params && typeof params === "object"
+        ? (params as Record<string, unknown>)
+        : {};
+
+    if (method === "item/commandExecution/requestApproval") {
+      const networkCtx = record.networkApprovalContext as
+        | { host?: string }
+        | null
+        | undefined;
+      const request: ApprovalRequest = {
+        kind: "commandExecution",
+        itemId: String(record.itemId ?? ""),
+        command: typeof record.command === "string" ? record.command : null,
+        cwd: typeof record.cwd === "string" ? record.cwd : null,
+        reason: typeof record.reason === "string" ? record.reason : null,
+        networkHost: networkCtx?.host ?? null,
+      };
+      const decision = await this.askApproval(request);
+      this.respond(id, { decision });
+      if (decision === "cancel") {
+        this.currentCancelCallback?.();
+      }
+      return;
+    }
+
+    if (method === "item/fileChange/requestApproval") {
+      const itemId = String(record.itemId ?? "");
+      const request: ApprovalRequest = {
+        kind: "fileChange",
+        itemId,
+        reason: typeof record.reason === "string" ? record.reason : null,
+        grantRoot:
+          typeof record.grantRoot === "string" ? record.grantRoot : null,
+        changes: this.fileChangeItems.get(itemId) ?? [],
+      };
+      const decision = await this.askApproval(request);
+      this.respond(id, { decision });
+      if (decision === "cancel") {
+        this.currentCancelCallback?.();
+      }
+      return;
+    }
+
+    if (method === "item/permissions/requestApproval") {
+      const requestedPermissions = (record.permissions ??
+        {}) as PermissionProfile;
+      const request: ApprovalRequest = {
+        kind: "permissions",
+        itemId: String(record.itemId ?? ""),
+        cwd: typeof record.cwd === "string" ? record.cwd : null,
+        reason: typeof record.reason === "string" ? record.reason : null,
+        permissions: requestedPermissions,
+      };
+      const decision = await this.askApproval(request);
+      if (decision === "accept" || decision === "acceptForSession") {
+        const granted: Record<string, unknown> = {};
+        if (requestedPermissions.network) {
+          granted.network = requestedPermissions.network;
+        }
+        if (requestedPermissions.fileSystem) {
+          granted.fileSystem = requestedPermissions.fileSystem;
+        }
+        this.respond(id, {
+          permissions: granted,
+          scope: decision === "acceptForSession" ? "session" : "turn",
+        });
+      } else {
+        this.respond(id, { permissions: {}, scope: "turn" });
+        if (decision === "cancel") {
+          this.currentCancelCallback?.();
+        }
+      }
+      return;
+    }
+
+    if (method === "mcpServer/elicitation/request") {
+      this.respond(id, { action: "decline", content: null, _meta: null });
+      return;
+    }
+
+    if (method === "item/tool/requestUserInput") {
+      this.respond(id, { answers: {} });
+      return;
+    }
+
+    this.respondError(id, -32601, `Method not supported: ${method}`);
+  }
+
+  private async askApproval(
+    request: ApprovalRequest,
+  ): Promise<ApprovalDecision> {
+    const { title } = formatApprovalDetails(request, this.cwd);
+    this.emit("permission", title);
+    this.pauseTurnTimer();
+    let decision: ApprovalDecision = "decline";
+    try {
+      if (this.currentApprovalHandler) {
+        decision = await this.currentApprovalHandler(request);
+      }
+    } catch {
+      decision = "decline";
+    } finally {
+      this.resumeTurnTimer();
+    }
+    return decision;
+  }
+
+  private handleNotification(method: string, params: unknown): void {
+    const record =
+      params && typeof params === "object"
+        ? (params as Record<string, unknown>)
+        : {};
+
+    if (method === "turn/completed") {
+      const turn = record.turn as TurnPayload | undefined;
+      if (!turn || !this.activeTurnWaiter) return;
+      if (
+        this.activeTurnWaiter.turnId &&
+        turn.id &&
+        this.activeTurnWaiter.turnId !== turn.id
+      ) {
+        return;
+      }
+      const waiter = this.activeTurnWaiter;
+      this.clearTurnWaiter();
+      waiter.resolve(turn);
+      return;
+    }
+
+    if (method === "item/reasoning/summaryTextDelta") {
+      const itemId = String(record.itemId ?? "reasoning");
+      const delta = typeof record.delta === "string" ? record.delta : "";
+      if (!this.reasoningStartTimes.has(itemId)) {
+        this.reasoningStartTimes.set(itemId, Date.now());
+      }
+      const next = (this.reasoningSummaries.get(itemId) ?? "") + delta;
+      this.reasoningSummaries.set(itemId, next);
+      const headline = extractReasoningHeadline(next);
+      this.emit("thinking", headline ? `Thinking: ${headline}` : "Thinking");
+      return;
+    }
+
+    if (method === "item/agentMessage/delta") {
+      const itemId = String(record.itemId ?? "message");
+      const delta = typeof record.delta === "string" ? record.delta : "";
+      let tracked = this.agentMessages.get(itemId);
+      if (!tracked) {
+        tracked = { text: "", phase: null, truncated: false };
+        this.agentMessages.set(itemId, tracked);
+      }
+      if (tracked.text.length + delta.length > MAX_OUTPUT_CHARS) {
+        tracked.text += delta.slice(0, MAX_OUTPUT_CHARS - tracked.text.length);
+        tracked.truncated = true;
+      } else {
+        tracked.text += delta;
+      }
+      this.activePreviewText = tracked.text;
+      this.emit(
+        "message",
+        tracked.phase === "commentary" ? "Working" : "Responding",
+      );
+      return;
+    }
+
+    if (method === "item/fileChange/patchUpdated") {
+      const itemId = String(record.itemId ?? "");
+      const changes = Array.isArray(record.changes)
+        ? (record.changes as FileUpdateChange[])
+        : undefined;
+      if (itemId && changes) {
+        this.fileChangeItems.set(itemId, changes);
+      }
+      return;
+    }
+
+    if (method === "item/started") {
+      const item = record.item as Record<string, unknown> | undefined;
+      if (!item || typeof item.type !== "string") return;
+      const itemId = String(item.id ?? "");
+
+      if (item.type === "reasoning") {
+        if (itemId && !this.reasoningStartTimes.has(itemId)) {
+          this.reasoningStartTimes.set(itemId, Date.now());
+        }
+        this.emit("thinking", "Thinking");
+        return;
+      }
+
+      if (item.type === "agentMessage") {
+        const text = typeof item.text === "string" ? item.text : "";
+        const phase = typeof item.phase === "string" ? item.phase : null;
+        if (itemId) {
+          this.agentMessages.set(itemId, {
+            text,
+            phase,
+            truncated: false,
+          });
+        }
+        if (text) {
+          this.activePreviewText = text;
+        }
+        return;
+      }
+
+      if (item.type === "commandExecution") {
+        const cmd =
+          typeof item.command === "string"
+            ? sanitizeExcerpt(item.command, 88)
+            : "command";
+        this.emit("tool", `Running: $ ${cmd}`);
+        return;
+      }
+
+      if (item.type === "fileChange") {
+        const changes = Array.isArray(item.changes)
+          ? (item.changes as FileUpdateChange[])
+          : [];
+        if (itemId) {
+          this.fileChangeItems.set(itemId, changes);
+        }
+        const summary = formatFileChangesSummary(changes, this.cwd);
+        this.emit(
+          "tool",
+          summary ? `Editing: ${summary}` : "Applying file changes",
+        );
+        return;
+      }
+
+      if (item.type === "mcpToolCall") {
+        const label = sanitizeExcerpt(
+          `${String(item.server ?? "mcp")}/${String(item.tool ?? "tool")}`,
+          88,
+        );
+        this.emit("tool", `Running: ${label}`);
+        return;
+      }
+
+      if (item.type === "webSearch") {
+        const query =
+          typeof item.query === "string"
+            ? sanitizeExcerpt(item.query, 80)
+            : "web";
+        this.emit("tool", `Searching: ${query}`);
+        return;
+      }
+
+      if (item.type === "collabAgentToolCall") {
+        const label = sanitizeExcerpt(String(item.tool ?? "sub-agent"), 88);
+        this.emit("tool", `Running: ${label}`);
+        return;
+      }
+      return;
+    }
+
+    if (method === "item/completed") {
+      const item = record.item as Record<string, unknown> | undefined;
+      if (!item || typeof item.type !== "string") return;
+      const itemId = String(item.id ?? "");
+      if (itemId && this.finalizedItems.has(itemId)) return;
+      if (itemId) this.finalizedItems.add(itemId);
+
+      if (item.type === "reasoning") {
+        const startedMs =
+          (typeof item.startedAtMs === "number"
+            ? item.startedAtMs
+            : undefined) ?? this.reasoningStartTimes.get(itemId);
+        const completedMs =
+          typeof item.completedAtMs === "number"
+            ? item.completedAtMs
+            : Date.now();
+        const seconds =
+          startedMs !== undefined
+            ? `${Math.max(0.1, (completedMs - startedMs) / 1000).toFixed(1)}s`
+            : undefined;
+        const summaryParts = Array.isArray(item.summary)
+          ? item.summary.filter((s): s is string => typeof s === "string")
+          : [];
+        const combinedSummary =
+          summaryParts.join("\n") ||
+          (itemId ? (this.reasoningSummaries.get(itemId) ?? "") : "");
+        const headline = extractReasoningHeadline(combinedSummary);
+        const base = seconds ? `○ Thought for ${seconds}` : "○ Thought";
+        this.activities.push(headline ? `${base} — ${headline}` : base);
+        this.emit("thinking", headline ? `Thought: ${headline}` : "Thinking");
+        return;
+      }
+
+      if (item.type === "agentMessage") {
+        const tracked = itemId ? this.agentMessages.get(itemId) : undefined;
+        const rawText =
+          typeof item.text === "string" && item.text.length > 0
+            ? item.text
+            : (tracked?.text ?? "");
+        const text =
+          rawText.length > MAX_OUTPUT_CHARS
+            ? rawText.slice(0, MAX_OUTPUT_CHARS)
+            : rawText;
+        const phase =
+          typeof item.phase === "string"
+            ? item.phase
+            : (tracked?.phase ?? null);
+
+        if (text.trim()) {
+          this.lastAgentMessageText = text;
+          this.activePreviewText = text;
+          if (phase === "commentary") {
+            this.activities.push(`💬 ${sanitizeExcerpt(text, 100)}`);
+            this.emit("message", "Working");
+          } else if (phase === "final_answer") {
+            this.finalAnswerTexts.push(text);
+            this.emit("message", "Responding");
+          } else {
+            this.emit("message", "Responding");
+          }
+        }
+        return;
+      }
+
+      if (item.type === "commandExecution") {
+        const cmd =
+          typeof item.command === "string"
+            ? sanitizeExcerpt(item.command, 88)
+            : "command";
+        const status = String(item.status ?? "completed");
+        const failed =
+          status === "failed" ||
+          status === "declined" ||
+          (typeof item.exitCode === "number" && item.exitCode !== 0);
+        const verb =
+          status === "declined" ? "Declined" : failed ? "Failed" : "Completed";
+        this.activities.push(`● ${verb} ($ ${cmd})`);
+        this.emit("tool", `${verb}: $ ${cmd}`);
+        return;
+      }
+
+      if (item.type === "fileChange") {
+        const changes = Array.isArray(item.changes)
+          ? (item.changes as FileUpdateChange[])
+          : (this.fileChangeItems.get(itemId) ?? []);
+        const summary =
+          formatFileChangesSummary(changes, this.cwd) ?? "file changes";
+        const status = String(item.status ?? "completed");
+        const verb =
+          status === "declined"
+            ? "Declined"
+            : status === "failed"
+              ? "Failed"
+              : "Edited";
+        this.activities.push(`● ${verb} (${summary})`);
+        this.emit("tool", `${verb}: ${summary}`);
+        return;
+      }
+
+      if (item.type === "mcpToolCall") {
+        const label = sanitizeExcerpt(
+          `${String(item.server ?? "mcp")}/${String(item.tool ?? "tool")}`,
+          88,
+        );
+        const status = String(item.status ?? "completed");
+        const verb = status === "failed" ? "Failed" : "Completed";
+        this.activities.push(`● ${verb} (${label})`);
+        this.emit("tool", `${verb}: ${label}`);
+        return;
+      }
+
+      if (item.type === "webSearch") {
+        const query =
+          typeof item.query === "string"
+            ? sanitizeExcerpt(item.query, 80)
+            : "web search";
+        this.activities.push(`● Searched (${query})`);
+        this.emit("tool", `Searched: ${query}`);
+        return;
+      }
+
+      if (item.type === "imageView") {
+        const filePath =
+          typeof item.path === "string"
+            ? shortenPath(item.path, this.cwd)
+            : "image";
+        this.activities.push(`● Viewed (${sanitizeExcerpt(filePath, 88)})`);
+        return;
+      }
+
+      if (item.type === "collabAgentToolCall") {
+        const label = sanitizeExcerpt(String(item.tool ?? "sub-agent"), 88);
+        const status = String(item.status ?? "completed");
+        const verb = status === "failed" ? "Failed" : "Completed";
+        this.activities.push(`● ${verb} (${label})`);
+        this.emit("tool", `${verb}: ${label}`);
+      }
+    }
+  }
+
+  private emit(phase: DelegationPhase, text: string): void {
+    const preview =
+      this.activePreviewText.length > 0
+        ? this.activePreviewText.slice(-STREAM_PREVIEW_CHARS)
+        : undefined;
+    this.currentActivityHandler?.({
+      phase,
+      text,
+      model: this.activeModelLabel,
+      effort: this.activeEffort,
+      activities: [...this.activities],
+      preview,
+    });
+  }
+
+  private request(
+    method: string,
+    params: unknown,
+    timeoutMs: number,
+  ): Promise<JsonRpcMessage> {
+    if (!this.child || this.closed) {
+      return Promise.reject(
+        new CodexAppServerError("Codex app-server is not running."),
+      );
+    }
+    const id = this.nextId++;
+    return new Promise((resolve, reject) => {
+      const waiter: PendingRequest = {
+        resolve,
+        reject,
+        method,
+      };
+      waiter.timer = setTimeout(() => {
+        this.pending.delete(id);
+        reject(
+          new CodexAppServerError(
+            `Codex app-server timed out during ${method}.`,
+          ),
+        );
+      }, timeoutMs);
+      waiter.timer.unref();
+      this.pending.set(id, waiter);
+      this.write({ jsonrpc: "2.0", id, method, params });
+    });
+  }
+
+  private notify(method: string, params: unknown): void {
+    if (!this.closed) this.write({ jsonrpc: "2.0", method, params });
+  }
+
+  private respond(id: number | string, result: unknown): void {
+    this.write({ jsonrpc: "2.0", id, result });
+  }
+
+  private respondError(
+    id: number | string,
+    code: number,
+    message: string,
+  ): void {
+    this.write({ jsonrpc: "2.0", id, error: { code, message } });
+  }
+
+  private write(message: JsonRpcMessage): void {
+    if (!this.child || this.closed) return;
+    this.child.stdin.write(`${JSON.stringify(message)}\n`);
+  }
+
+  private remoteError(error: unknown): CodexAppServerError {
+    const code =
+      error && typeof error === "object" && "code" in error
+        ? String(error.code)
+        : "unknown";
+    const message =
+      error && typeof error === "object" && "message" in error
+        ? String(error.message)
+        : "request failed";
+    if (isAuthMessage(message)) {
+      return new CodexAppServerError(
+        "Codex sign-in required. Run 'codex login' in your terminal (or set OPENAI_API_KEY), then retry.",
+      );
+    }
+    return new CodexAppServerError(
+      `Codex app-server request failed (${code}): ${sanitizeExcerpt(message)}`,
+    );
+  }
+
+  private turnError(
+    error: TurnErrorPayload | null | undefined,
+  ): CodexAppServerError {
+    const message = error?.message ?? "Codex turn failed.";
+    if (error?.codexErrorInfo === "unauthorized" || isAuthMessage(message)) {
+      return new CodexAppServerError(
+        "Codex sign-in required. Run 'codex login' in your terminal (or set OPENAI_API_KEY), then retry.",
+      );
+    }
+    return new CodexAppServerError(
+      `Codex turn failed: ${sanitizeExcerpt(message, 160)}`,
+    );
+  }
+
+  private failAll(error: Error): void {
+    for (const waiter of this.pending.values()) {
+      if (waiter.timer !== undefined) clearTimeout(waiter.timer);
+      waiter.reject(error);
+    }
+    this.pending.clear();
+    if (this.activeTurnWaiter) {
+      const waiter = this.activeTurnWaiter;
+      this.clearTurnWaiter();
+      waiter.reject(error);
+    }
+  }
+
+  private killChild(
+    child: ChildProcessWithoutNullStreams,
+    signal: NodeJS.Signals,
+  ): void {
+    if (process.platform === "win32") {
+      child.kill();
+      return;
+    }
+    try {
+      if (child.pid === undefined) throw new Error("missing child pid");
+      process.kill(-child.pid, signal);
+    } catch {
+      child.kill(signal);
+    }
+  }
+
+  private async waitForExit(
+    exitPromise: Promise<void> | undefined,
+    timeoutMs: number,
+  ): Promise<void> {
+    if (!exitPromise) return;
+    let timer: NodeJS.Timeout | undefined;
+    await Promise.race([
+      exitPromise,
+      new Promise<void>((resolve) => {
+        timer = setTimeout(resolve, timeoutMs);
+        timer.unref();
+      }),
+    ]);
+    if (timer !== undefined) clearTimeout(timer);
+  }
+}

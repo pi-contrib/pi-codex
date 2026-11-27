@@ -1,0 +1,49 @@
+{
+  "name": "@pi-contrib/pi-codex",
+  "version": "0.1.0",
+  "description": "Delegate tasks from Pi to OpenAI's Codex CLI (codex) over app-server — live streaming, interactive approvals, and shared context",
+  "license": "MIT",
+  "type": "module",
+  "repository": "https://github.com/pi-contrib/pi-codex.git",
+  "keywords": [
+    "pi-package",
+    "codex",
+    "openai",
+    "app-server",
+    "coding-agent"
+  ],
+  "engines": {
+    "node": ">=22"
+  },
+  "files": [
+    "src/index.ts",
+    "src/app-server-client.ts",
+    "CHANGELOG.md",
+    "docs/spec.md"
+  ],
+  "pi": {
+    "extensions": [
+      "./src/index.ts"
+    ]
+  },
+  "publishConfig": {
+    "registry": "https://npm.pkg.github.com"
+  },
+  "scripts": {
+    "check": "tsc --noEmit",
+    "lint": "biome check src test biome.json package.json tsconfig.json",
+    "format": "biome check --write src test biome.json package.json tsconfig.json",
+    "test": "node --experimental-strip-types --test test/*.test.mjs"
+  },
+  "peerDependencies": {
+    "@earendil-works/pi-ai": "^1.6.1",
+    "@earendil-works/pi-coding-agent": "^1.6.1"
+  },
+  "devDependencies": {
+    "@biomejs/biome": "2.6.9",
+    "@earendil-works/pi-ai": "1.6.1",
+    "@earendil-works/pi-coding-agent": "1.6.1",
+    "@types/node": "22.20.7",
+    "typescript": "5.9.3"
+  }
+}
