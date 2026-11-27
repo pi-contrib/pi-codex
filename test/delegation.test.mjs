@@ -4,12 +4,17 @@ import { fileURLToPath } from "node:url";
 import {
   CodexAppServerError,
   CodexAppServerSession,
+  describeWebSearch,
   formatApprovalDetails,
+  parseUnifiedDiffSummary,
 } from "../src/app-server-client.ts";
 import {
   buildContextContent,
   CUSTOM_MESSAGE_TYPE,
   createCodexExtension,
+  formatBoundedDiffMarkdown,
+  formatDiffBadge,
+  formatTokenCount,
   truncateForLlm,
 } from "../src/index.ts";
 
@@ -117,7 +122,7 @@ test("CodexAppServerSession paginates models, separates commentary from final_an
     // Final text contains only final_answer, not commentary.
     assert.match(
       first.text,
-      /Turn 1 on mock-thread-\d+ \(gpt-5\.4\/medium sandbox=workspaceWrite net=true reviewer=user\): Hello world/,
+      /Turn 1 on mock-thread-\d+-1 \(gpt-5\.4\/medium sandbox=workspaceWrite net=true reviewer=user\): Hello world/,
     );
     assert.doesNotMatch(first.text, /Checking package\.json first/);
 
@@ -349,5 +354,117 @@ test("extension /codex keeps model & effort sticky across reset and tree rewinds
       { type: "session_shutdown", reason: "quit" },
       baseCtx,
     );
+  }
+});
+
+test("describeWebSearch falls back to structured action when query is empty", () => {
+  assert.equal(describeWebSearch({ query: "node docs" }), "node docs");
+  assert.equal(
+    describeWebSearch({
+      query: "",
+      action: { type: "search", queries: ["a", "b"] },
+    }),
+    "a, b",
+  );
+  assert.equal(
+    describeWebSearch({
+      query: "",
+      action: { type: "open_page", url: "https://example.com" },
+    }),
+    "open https://example.com",
+  );
+  assert.equal(describeWebSearch({ query: "", action: null }), "the web");
+});
+
+test("parseUnifiedDiffSummary, token/diff formatters, and buildContextContent handle diff and steering metadata", () => {
+  const diff = parseUnifiedDiffSummary(
+    "diff --git a/src/a.ts b/src/a.ts\n--- a/src/a.ts\n+++ b/src/a.ts\n@@ -1 +1,2 @@\n-old\n+new1\n+new2\n",
+  );
+  assert.ok(diff);
+  assert.deepEqual(diff.files, ["src/a.ts"]);
+  assert.equal(diff.added, 2);
+  assert.equal(diff.removed, 1);
+  assert.equal(formatDiffBadge(diff), "+2 -1");
+  assert.equal(
+    formatTokenCount({
+      totalTokens: 14200,
+      inputTokens: 10000,
+      cachedInputTokens: 0,
+      outputTokens: 4200,
+      reasoningOutputTokens: 0,
+    }),
+    "14.2k tok",
+  );
+
+  const bounded = formatBoundedDiffMarkdown("line1\nline2\nline3\nline4", 2);
+  assert.match(bounded, /```diff/);
+  assert.match(bounded, /2 more diff lines/);
+
+  const ctx = buildContextContent(
+    "Fix bug",
+    {
+      text: "Fixed.",
+      model: "GPT-5.4",
+      effort: "high",
+      status: "completed",
+      diff,
+      steeredNotes: ["Focus on src/a.ts"],
+    },
+    false,
+  );
+  assert.match(ctx, /Steering notes: Focus on src\/a\.ts/);
+  assert.match(ctx, /Changed files \(\+2 -1\): src\/a\.ts/);
+  assert.doesNotMatch(ctx, /@@ -1 \+1,2 @@/);
+});
+
+test("CodexAppServerSession supports isolated read-only runReview, mid-turn steerTurn, and plan/diff/token telemetry", async () => {
+  const session = new CodexAppServerSession(process.cwd(), mockSessionOptions);
+  try {
+    const livePlans = [];
+    const first = await session.runTurn("[with-plan] [with-diff] initial", {
+      onApproval: async () => "decline",
+      onActivity: (a) => {
+        if (a.plan.length > 0) livePlans.push(a.plan);
+      },
+    });
+    assert.ok(livePlans.length > 0);
+    assert.equal(first.plan.length, 3);
+    assert.equal(first.diff?.added, 2);
+    assert.equal(first.diff?.removed, 1);
+    assert.deepEqual(first.diff?.files, ["src/index.ts"]);
+    assert.equal(first.tokenUsage?.totalTokens, 14200);
+
+    // Native code review runs on a dedicated ephemeral read-only thread (thread-2) without disturbing thread-1.
+    const review = await session.runReview({
+      target: { type: "baseBranch", branch: "main" },
+      model: "gpt-5.4",
+      effort: "high",
+    });
+    assert.match(
+      review.text,
+      /Review on mock-thread-\d+-2 \(sandbox=read-only model=gpt-5\.4 effort=high target=baseBranch:main\): Found 1 P1 issue\./,
+    );
+
+    // Next normal turn still runs on the original warm coding thread (thread-1) and supports turn/steer!
+    let steered = false;
+    const steeredTurn = await session.runTurn("[wait-steer] keep going", {
+      onApproval: async () => "decline",
+      onActivity: (a) => {
+        if (!steered && a.steerable) {
+          steered = true;
+          void session.steerTurn("focus on unit tests");
+        }
+      },
+    });
+    assert.match(steeredTurn.text, /on mock-thread-\d+-1 /);
+    assert.match(steeredTurn.text, /steered=focus on unit tests/);
+    assert.deepEqual(steeredTurn.steeredNotes, ["focus on unit tests"]);
+    assert.ok(
+      steeredTurn.activities.some((step) =>
+        step.includes("↳ Steered: focus on unit tests"),
+      ),
+    );
+  } finally {
+    await session.close();
   }
 });

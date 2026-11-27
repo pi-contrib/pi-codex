@@ -33,7 +33,9 @@ function setup(mode = "tui", options = mockSessionOptions) {
   const events = [];
   const theme = createTheme();
   const keybindings = {
-    matches: (data, id) => data === "\x1b" && id === "tui.select.cancel",
+    matches: (data, id) =>
+      (data === "\x1b" && id === "tui.select.cancel") ||
+      (data === "\x0f" && id === "app.tools.expand"),
   };
   const fakeTui = {
     requestRender() {
@@ -77,6 +79,10 @@ function setup(mode = "tui", options = mockSessionOptions) {
       async select(title, choices, opts) {
         events.push(["select", title, choices, opts]);
         return choices[0];
+      },
+      async input(title, placeholder, opts) {
+        events.push(["input", title, placeholder, opts]);
+        return "focus on edge cases";
       },
       async editor(title) {
         events.push(["editor", title]);
@@ -167,6 +173,23 @@ test("message renderer displays single card with model, effort, collapsed step c
       status: "completed",
       durationMs: 2400,
       readOnly: true,
+      plan: [
+        { step: "Inspect tokens", status: "completed" },
+        { step: "Verify expiry", status: "inProgress" },
+      ],
+      diff: {
+        diff: "diff --git a/src/auth.ts b/src/auth.ts\n--- a/src/auth.ts\n+++ b/src/auth.ts\n-old\n+new\n",
+        files: ["src/auth.ts"],
+        added: 1,
+        removed: 1,
+      },
+      tokenUsage: {
+        totalTokens: 14200,
+        inputTokens: 10000,
+        cachedInputTokens: 0,
+        outputTokens: 4200,
+        reasoningOutputTokens: 0,
+      },
       activities: [
         "○ Thought for 0.8s — Checking auth tokens",
         "● Completed ($ cat src/auth.ts)",
@@ -187,8 +210,10 @@ test("message renderer displays single card with model, effort, collapsed step c
   assert.match(collapsed, /<success>✓ Codex<\/success>/);
   assert.match(collapsed, /<text>GPT-5\.4 \(high\)<\/text>/);
   assert.match(collapsed, /\[read-only\]/);
+  assert.match(collapsed, /\+1 -1/);
+  assert.match(collapsed, /14\.2k tok/);
   assert.match(collapsed, /2\.4s/);
-  assert.match(collapsed, /3 steps \(ctrl\+o to view steps\)/);
+  assert.match(collapsed, /3 steps, 1 file diff \(ctrl\+o to view steps\)/);
   assert.match(collapsed, /All checks passed\./);
 
   const expanded = messageRenderer
@@ -199,9 +224,11 @@ test("message renderer displays single card with model, effort, collapsed step c
     )
     .render(120)
     .join("\n");
+  assert.match(expanded, /✓ Inspect tokens/);
   assert.match(expanded, /Checking auth tokens/);
   assert.match(expanded, /Completed \(\$ cat src\/auth\.ts\)/);
   assert.match(expanded, /Found one edge case/);
+  assert.match(expanded, /diff --git a\/src\/auth\.ts/);
 });
 
 test("codex tool renders call header with effort, partial progress, and collapsed 15-line Markdown preview", () => {
@@ -325,6 +352,7 @@ test("bare /codex in TUI opens the interactive menu with effort switcher and RPC
     const selectEvent = tuiSetup.events.find(([type]) => type === "select");
     assert.ok(selectEvent);
     assert.ok(selectEvent[2].includes("Delegate task..."));
+    assert.ok(selectEvent[2].includes("Run code review..."));
     assert.ok(selectEvent[2].includes("Switch model..."));
     assert.ok(selectEvent[2].includes("Switch reasoning effort..."));
     assert.ok(tuiSetup.events.some(([type]) => type === "editor"));
@@ -351,6 +379,69 @@ test("bare /codex in TUI opens the interactive menu with effort switcher and RPC
     await rpcSetup.lifecycle.get("session_shutdown")?.(
       { type: "session_shutdown", reason: "quit" },
       rpcSetup.ctx,
+    );
+  }
+});
+
+test("codex tool runs native review target and CodexLivePanel supports Enter steering", async () => {
+  const { tool, command, ctx, events, theme, lifecycle } = setup("tui");
+  try {
+    const reviewCall = tool
+      .renderCall({ review: { target: "baseBranch", branch: "main" } }, theme, {
+        executionStarted: false,
+        expanded: false,
+        state: {},
+      })
+      .render(100)
+      .join("\n");
+    assert.match(reviewCall, /codex \[review: baseBranch\] \[read-only\]/);
+
+    const reviewRes = await tool.execute(
+      "rev-1",
+      { review: { target: "uncommittedChanges" } },
+      undefined,
+      undefined,
+      ctx,
+    );
+    assert.equal(reviewRes.isError, undefined);
+    assert.match(
+      reviewRes.content[0].text,
+      /target=uncommittedChanges\): Found 1 P1 issue\./,
+    );
+
+    // Trigger Enter steering while /codex is waiting on [wait-steer].
+    const turnPromise = command.handler("[wait-steer] [with-plan] audit", ctx);
+    await new Promise((resolve) => setTimeout(resolve, 120));
+    const componentEvent = [...events]
+      .reverse()
+      .find(([type]) => type === "custom:component");
+    assert.ok(componentEvent);
+    const liveLines = componentEvent[1].render(100).join("\n");
+    assert.match(
+      liveLines,
+      /enter to steer · ctrl\+o to expand steps · esc to cancel/,
+    );
+    assert.match(liveLines, /✓ Inspect package\.json/);
+    componentEvent[1].handleInput("\x0f");
+    assert.match(
+      componentEvent[1].render(100).join("\n"),
+      /ctrl\+o to collapse steps/,
+    );
+    componentEvent[1].handleInput("\x0f");
+    componentEvent[1].handleInput("\r");
+
+    await turnPromise;
+    assert.ok(events.some(([type]) => type === "input"));
+    const sent = events.filter(([type]) => type === "message");
+    assert.equal(sent.length, 1);
+    assert.match(
+      sent[0][1].details.responseText,
+      /steered=focus on edge cases/,
+    );
+  } finally {
+    await lifecycle.get("session_shutdown")?.(
+      { type: "session_shutdown", reason: "quit" },
+      ctx,
     );
   }
 });

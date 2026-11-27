@@ -23,16 +23,17 @@
 - **Cancelled runs:** Pressing `Esc` during `/codex` interrupts the turn and shows an info notification (`Codex delegation cancelled.`) without polluting Pi's LLM context. Failed runs notify without injecting broken context.
 
 ### LLM-Callable `codex` Tool
-- Registered with `executionMode: "sequential"` so concurrent tool calls cannot race on the shared app-server thread.
+- Registered with `executionMode: "sequential"` so concurrent tool calls cannot race on the shared app-server process.
 - **Parameters:**
-  - `task: string` — Task instructions to send to Codex.
+  - `task?: string` — Task instructions to send to Codex (required unless `review` is provided).
+  - `review?: { target: "uncommittedChanges" | "baseBranch" | "commit" | "custom", branch?: string, sha?: string, title?: string, instructions?: string }` — Invoke Codex's native `review/start` code-review harness on an isolated ephemeral read-only thread.
   - `model?: string` — Optional single-turn model ID override (does not mutate the user's sticky `/codex` model).
   - `effort?: string` — Optional single-turn reasoning effort override (e.g. `low`, `medium`, `high`, `xhigh`; does not mutate the user's sticky `/codex` effort).
   - `readOnly?: boolean` — Enforce read-only offline sandbox (`{ type: "readOnly", networkAccess: false }`) and auto-decline approval prompts for this call.
   - `newSession?: boolean` — Reset the warm Codex thread before running this task.
 - **System prompt guidance (`promptSnippet` & `promptGuidelines`):**
-  - `promptSnippet`: `"Delegate a task to the Codex CLI agent (codex) when explicitly requested by the user"`
-  - `promptGuidelines`: Instruct Pi's active model to call `codex` **only** when the user explicitly asks to consult, ask, or delegate to Codex—never proactively on normal coding turns.
+  - `promptSnippet`: `"Delegate a task or native code review to the Codex CLI agent (codex) when explicitly requested by the user"`
+  - `promptGuidelines`: Instruct Pi's active model to call `codex` **only** when the user explicitly asks to consult, ask, review with, or delegate to Codex—never proactively on normal coding turns, and to pass `review` when requesting a code review.
 
 ---
 
@@ -68,28 +69,31 @@ Single slash command: `/codex` (matches the `codex` CLI binary name; no CLI `--f
 ### Bare `/codex` Menu (TUI Mode)
 Running `/codex` with no arguments opens `ctx.ui.select` titled with live session state (e.g., `Codex · gpt-5.4 (high) · active session · read-only` or `Codex · idle`):
 1. **Delegate task...** — Opens `ctx.ui.editor` and runs if non-empty.
-2. **Switch model...** — Connects lazily if needed, displays live non-hidden models from `model/list` (`current` marked), and updates sticky model (adjusting effort to the model's default if incompatible).
-3. **Switch reasoning effort...** — Connects lazily if needed, displays `supportedReasoningEfforts` for the active model (`current` marked), and updates sticky effort.
-4. **Permissions: Ask / Read-only** — Toggles session permission mode between interactive prompts (`Ask`) and offline read-only sandbox + auto-decline (`Read-only`).
-5. **Reset session** — Closes the active app-server process/thread (shown when a session is active) while preserving sticky preferences.
+2. **Run code review...** — Picks a native `review/start` target (`Uncommitted changes`, `Against a base branch...`, `Recent commit...`, or `Custom review instructions...`) and runs on an isolated ephemeral `read-only` thread inside the warm `app-server` process (preserving any active coding thread).
+3. **Switch model...** — Connects lazily if needed, displays live non-hidden models from `model/list` (`current` marked), and updates sticky model (adjusting effort to the model's default if incompatible).
+4. **Switch reasoning effort...** — Connects lazily if needed, displays `supportedReasoningEfforts` for the active model (`current` marked), and updates sticky effort.
+5. **Permissions: Ask / Read-only** — Toggles session permission mode between interactive prompts (`Ask`) and offline read-only sandbox + auto-decline (`Read-only`).
+6. **Reset session** — Closes the active app-server process/thread (shown when a session is active) while preserving sticky preferences.
 
-*(In non-TUI modes, bare `/codex` notifies `Usage: /codex <task>`. `review/start` and `serviceTier` pickers are intentionally omitted in v1; `service_tier` is inherited from `~/.codex/config.toml`.)*
+*(In non-TUI modes, bare `/codex` notifies `Usage: /codex <task>`. `service_tier` is inherited from `~/.codex/config.toml`.)*
 
 ---
 
-## 5. Live Execution & Streaming UX
+## 5. Live Execution, Steering & Telemetry UX
 
 ### Manual `/codex` in TUI Mode (`ctx.ui.custom`)
 While `/codex` runs, replace the editor slot temporarily using `ctx.ui.custom()` (`CodexLivePanel`):
 - **Locks the prompt editor** and handles cancellation via `Esc` (`keybindings.matches(data, "tui.select.cancel")`).
-- **Dialog-stack friendly:** When Codex requests approval, Pi's dialog stack pushes `ctx.ui.select()` over the live panel and pops back once answered.
+- **Mid-turn live steering (`turn/steer`):** During steerable regular turns (hidden on non-steerable `review/start` turns), pressing `Enter` opens a single-line `ctx.ui.input("Steer Codex:")` dialog wired to an `AbortSignal` that auto-closes if the turn finishes while open. Submitting sends `turn/steer` with `expectedTurnId`, logs `↳ Steered: …` in steps, and includes steering notes in `<codex_delegation>`.
+- **Dialog-stack friendly:** When Codex requests approval or the user opens steering input, Pi's dialog stack pushes `ctx.ui.select()` / `ctx.ui.input()` over the live panel and pops back once answered.
 - **Visual layout (width-clamped via `truncateToWidth`):**
   - Top & bottom `DynamicBorder`
   - **Status line:** `<spinner> Codex · <model (effort)> · <phase> · <elapsed>` (model badge uses `theme.fg("text", ...)`)
+  - **Live plan checklist (`turn/plan/updated`):** Renders active plan steps (`✓` completed, `▸` in progress, `○` pending) above recent activity when present.
   - **Reasoning summaries:** Live `item/reasoning/summaryTextDelta` surfaces a sanitized 1-line headline (`Thinking: <headline>`) while active and `○ Thought for Xs — <headline>` when completed (falling back to `○ Thought for Xs` when empty).
-  - **Recent activity (up to 4 lines):** Completed thoughts, commentary notes, command executions, file changes, MCP calls, web searches, and plans.
+  - **Recent activity (up to 4 lines):** Completed thoughts, commentary notes, steering notes, command executions, file changes, MCP calls, and web searches.
   - **Live response tail (up to 6 lines):** Streaming tail of the active `agentMessage` (`commentary` or `final_answer`).
-  - **Footer hint:** `esc to cancel`
+  - **Footer hint:** `enter to steer · esc to cancel` (or `esc to cancel` during non-steerable reviews).
 
 ### `codex` Tool Streaming (`isPartial: true`)
 - Honors the `signal` parameter passed to `execute(toolCallId, params, signal, onUpdate, ctx)`.
@@ -128,15 +132,15 @@ Both entry points use **one outer box**—never nested `Box`-in-`Box` containers
 
 ### `/codex` Message Card (`registerMessageRenderer`)
 Rendered inside a single `Box(outputPad, 1, customMessageBg)`:
-- **Header:** `<icon> Codex · <model (effort)> · <duration>` (+ `[read-only]` if set, + human status when not `completed`)
+- **Header:** `<icon> Codex · <model (effort)> · <+added -removed?> · <Xk tok?> · <duration>` (+ `[read-only]` if set, + human status when not `completed`)
 - **Task line:** `▸ <task>` (1-line truncated when collapsed; full prompt when expanded)
-- **Activity log:** Collapsed `● <N> steps (<keyHint("app.tools.expand", "to view steps")>)`; expanded (`Ctrl+O`) lists all chronological steps.
+- **Activity, plan & diff details:** Collapsed `● <N> steps (<keyHint("app.tools.expand", "to view steps")>)`; expanded (`Ctrl+O`) lists the final plan checklist (if any), all chronological steps, and a bounded 80-line unified diff preview from `turn/diff/updated`.
 - **Response body:** Full themed `Markdown` (`getMarkdownTheme()`) in both collapsed and expanded states.
 
 ### `codex` Tool Card (`renderCall` + `renderResult`, default shell)
 Rendered inside Pi's standard `ToolExecutionComponent` box (`padding 0, 0` on child components):
-- **`renderCall`:** `codex` (`toolTitle` bold) + optional model/effort badge (`text`) + `[read-only]` / `[new session]` tags (`muted`) + compact task preview (`dim`; full multiline when `expanded`).
-- **`renderResult` (final):** Status summary line + collapsed 15-visual-line `MarkdownPreviewComponent` (`… (N more lines, ctrl+o to expand)`); expanded (`Ctrl+O`) shows all chronological steps + full themed `Markdown`.
+- **`renderCall`:** `codex` (`toolTitle` bold) + optional model/effort badge (`text`) + `[review: <target>]` / `[read-only]` / `[new session]` tags (`muted`) + compact task preview (`dim`; full multiline when `expanded`).
+- **`renderResult` (final):** Status summary line (including `+added -removed` diff stats and `Xk tok` token usage when available) + collapsed 15-visual-line `MarkdownPreviewComponent` (`… (N more lines, ctrl+o to expand)`); expanded (`Ctrl+O`) shows plan checklist, all chronological steps, bounded 80-line unified diff preview, and complete themed `Markdown`.
 
 ---
 

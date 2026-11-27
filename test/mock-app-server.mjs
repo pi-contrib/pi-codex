@@ -1,10 +1,14 @@
 import { createInterface } from "node:readline";
 
-let threadId = null;
+let threadCounter = 0;
+const threads = new Map();
 let turnCount = 0;
 let nextRequestId = 1000;
 let activeTurnId = null;
+let activeTurnThreadId = null;
 let activeSlowTimer = null;
+let activeSteerResolve = null;
+let activeSteeredNotes = [];
 const pendingServerRequests = new Map();
 
 const page1Models = [
@@ -60,14 +64,34 @@ function sendServerRequest(method, params) {
   });
 }
 
-async function runMockTurn(turnId, params) {
+async function runMockTurn(threadId, turnId, params) {
   activeTurnId = turnId;
+  activeTurnThreadId = threadId;
+  activeSteeredNotes = [];
   const text = params?.input?.[0]?.text ?? "";
   const model = params?.model ?? "gpt-5.4";
   const effort = params?.effort ?? "medium";
   const sandboxType = params?.sandboxPolicy?.type ?? "unknown";
   const networkAccess = String(params?.sandboxPolicy?.networkAccess ?? "unset");
   const reviewer = params?.approvalsReviewer ?? "unset";
+
+  // Live plan update
+  if (text.includes("[with-plan]")) {
+    send({
+      jsonrpc: "2.0",
+      method: "turn/plan/updated",
+      params: {
+        threadId,
+        turnId,
+        explanation: "Breaking task into steps",
+        plan: [
+          { step: "Inspect package.json", status: "completed" },
+          { step: "Patch src/index.ts", status: "inProgress" },
+          { step: "Run test suite", status: "pending" },
+        ],
+      },
+    });
+  }
 
   // 1. Reasoning with summary delta
   const reasoningId = `reason-${turnCount}`;
@@ -296,6 +320,30 @@ async function runMockTurn(turnId, params) {
     },
   });
 
+  if (text.includes("[with-diff]")) {
+    send({
+      jsonrpc: "2.0",
+      method: "turn/diff/updated",
+      params: {
+        threadId,
+        turnId,
+        diff: "diff --git a/src/index.ts b/src/index.ts\n--- a/src/index.ts\n+++ b/src/index.ts\n@@ -1 +1,2 @@\n-const a = 1;\n+const a = 2;\n+const b = 3;\n",
+      },
+    });
+  }
+
+  if (text.includes("[wait-steer]")) {
+    await new Promise((resolve) => {
+      activeSteerResolve = resolve;
+      activeSlowTimer = setTimeout(() => {
+        activeSlowTimer = null;
+        activeSteerResolve = null;
+        resolve();
+      }, 2_000);
+    });
+    if (activeTurnId !== turnId) return;
+  }
+
   if (text.includes("[slow]")) {
     await new Promise((resolve) => {
       activeSlowTimer = setTimeout(() => {
@@ -308,7 +356,39 @@ async function runMockTurn(turnId, params) {
     }
   }
 
-  const reply = `Turn ${turnCount} on ${threadId} (${model}/${effort} sandbox=${sandboxType} net=${networkAccess} reviewer=${reviewer})${approvalSummary}: ${text}`;
+  send({
+    jsonrpc: "2.0",
+    method: "thread/tokenUsage/updated",
+    params: {
+      threadId,
+      turnId,
+      tokenUsage: {
+        last: {
+          totalTokens: 14200,
+          inputTokens: 10000,
+          cachedInputTokens: 4000,
+          cacheWriteInputTokens: 0,
+          outputTokens: 3200,
+          reasoningOutputTokens: 1000,
+        },
+        total: {
+          totalTokens: 14200,
+          inputTokens: 10000,
+          cachedInputTokens: 4000,
+          cacheWriteInputTokens: 0,
+          outputTokens: 3200,
+          reasoningOutputTokens: 1000,
+        },
+        modelContextWindow: 200000,
+      },
+    },
+  });
+
+  const steerSummary =
+    activeSteeredNotes.length > 0
+      ? ` steered=${activeSteeredNotes.join("|")}`
+      : "";
+  const reply = `Turn ${turnCount} on ${threadId} (${model}/${effort} sandbox=${sandboxType} net=${networkAccess} reviewer=${reviewer})${approvalSummary}${steerSummary}: ${text}`;
   const finalId = `final-${turnCount}`;
   const phase = text.includes("[legacy-phase]") ? null : "final_answer";
 
@@ -344,6 +424,7 @@ async function runMockTurn(turnId, params) {
   });
 
   activeTurnId = null;
+  activeTurnThreadId = null;
   send({
     jsonrpc: "2.0",
     method: "turn/completed",
@@ -354,6 +435,70 @@ async function runMockTurn(turnId, params) {
         status: "completed",
         error: null,
         durationMs: 120,
+      },
+    },
+  });
+}
+
+async function runMockReview(threadId, turnId, params) {
+  activeTurnId = turnId;
+  activeTurnThreadId = threadId;
+  const meta = threads.get(threadId) ?? {};
+  const target = params?.target ?? { type: "uncommittedChanges" };
+
+  send({
+    jsonrpc: "2.0",
+    method: "item/started",
+    params: {
+      threadId,
+      turnId,
+      startedAtMs: Date.now(),
+      item: {
+        type: "enteredReviewMode",
+        id: `rev-in-${turnCount}`,
+        review: "",
+      },
+    },
+  });
+
+  const targetDesc =
+    target.type === "baseBranch"
+      ? `baseBranch:${target.branch}`
+      : target.type === "commit"
+        ? `commit:${target.sha}`
+        : target.type === "custom"
+          ? `custom:${target.instructions}`
+          : "uncommittedChanges";
+
+  const reviewBody = `Review on ${threadId} (sandbox=${meta.sandbox} model=${meta.model} effort=${meta.effort} target=${targetDesc}): Found 1 P1 issue.`;
+
+  send({
+    jsonrpc: "2.0",
+    method: "item/completed",
+    params: {
+      threadId,
+      turnId,
+      completedAtMs: Date.now(),
+      item: {
+        type: "exitedReviewMode",
+        id: `rev-out-${turnCount}`,
+        review: reviewBody,
+      },
+    },
+  });
+
+  activeTurnId = null;
+  activeTurnThreadId = null;
+  send({
+    jsonrpc: "2.0",
+    method: "turn/completed",
+    params: {
+      threadId,
+      turn: {
+        id: turnId,
+        status: "completed",
+        error: null,
+        durationMs: 95,
       },
     },
   });
@@ -407,25 +552,33 @@ rl.on("line", (line) => {
   }
 
   if (msg.method === "thread/start") {
-    threadId = `mock-thread-${process.pid}`;
+    threadCounter += 1;
+    const id = `mock-thread-${process.pid}-${threadCounter}`;
+    const sandboxMode = msg.params?.sandbox ?? "workspace-write";
+    const model = msg.params?.model ?? "gpt-5.4";
+    const effort = msg.params?.config?.model_reasoning_effort ?? "medium";
+    threads.set(id, { sandbox: sandboxMode, model, effort });
     send({
       jsonrpc: "2.0",
       id: msg.id,
       result: {
-        thread: { id: threadId },
-        model: "gpt-5.4",
+        thread: { id },
+        model,
         modelProvider: "openai",
         cwd: msg.params?.cwd ?? process.cwd(),
         approvalPolicy: msg.params?.approvalPolicy ?? "on-request",
         approvalsReviewer: msg.params?.approvalsReviewer ?? "user",
-        sandbox: {
-          type: "workspaceWrite",
-          writableRoots: [msg.params?.cwd ?? process.cwd()],
-          networkAccess: true,
-          excludeTmpdirEnvVar: false,
-          excludeSlashTmp: false,
-        },
-        reasoningEffort: "medium",
+        sandbox:
+          sandboxMode === "read-only"
+            ? { type: "readOnly", networkAccess: false }
+            : {
+                type: "workspaceWrite",
+                writableRoots: [msg.params?.cwd ?? process.cwd()],
+                networkAccess: true,
+                excludeTmpdirEnvVar: false,
+                excludeSlashTmp: false,
+              },
+        reasoningEffort: effort,
       },
     });
     return;
@@ -434,6 +587,7 @@ rl.on("line", (line) => {
   if (msg.method === "turn/start") {
     turnCount += 1;
     const turnId = `turn-${turnCount}`;
+    const targetThreadId = msg.params?.threadId;
     send({
       jsonrpc: "2.0",
       id: msg.id,
@@ -441,7 +595,51 @@ rl.on("line", (line) => {
         turn: { id: turnId, status: "inProgress", error: null },
       },
     });
-    void runMockTurn(turnId, msg.params);
+    void runMockTurn(targetThreadId, turnId, msg.params);
+    return;
+  }
+
+  if (msg.method === "review/start") {
+    turnCount += 1;
+    const turnId = `review-turn-${turnCount}`;
+    const targetThreadId = msg.params?.threadId;
+    send({
+      jsonrpc: "2.0",
+      id: msg.id,
+      result: {
+        turn: { id: turnId, status: "inProgress", error: null },
+        reviewThreadId: targetThreadId,
+      },
+    });
+    void runMockReview(targetThreadId, turnId, msg.params);
+    return;
+  }
+
+  if (msg.method === "turn/steer") {
+    if (msg.params?.expectedTurnId !== activeTurnId) {
+      send({
+        jsonrpc: "2.0",
+        id: msg.id,
+        error: { code: -32602, message: "Active turn id mismatch" },
+      });
+      return;
+    }
+    const text = msg.params?.input?.[0]?.text ?? "";
+    if (text) activeSteeredNotes.push(text);
+    send({
+      jsonrpc: "2.0",
+      id: msg.id,
+      result: { turnId: activeTurnId },
+    });
+    if (activeSteerResolve) {
+      if (activeSlowTimer) {
+        clearTimeout(activeSlowTimer);
+        activeSlowTimer = null;
+      }
+      const resolve = activeSteerResolve;
+      activeSteerResolve = null;
+      resolve();
+    }
     return;
   }
 
@@ -451,14 +649,16 @@ rl.on("line", (line) => {
       activeSlowTimer = null;
     }
     const interruptedId = msg.params?.turnId ?? activeTurnId;
+    const targetThreadId = msg.params?.threadId ?? activeTurnThreadId;
     activeTurnId = null;
+    activeTurnThreadId = null;
     send({ jsonrpc: "2.0", id: msg.id, result: {} });
     if (interruptedId) {
       send({
         jsonrpc: "2.0",
         method: "turn/completed",
         params: {
-          threadId,
+          threadId: targetThreadId,
           turn: {
             id: interruptedId,
             status: "interrupted",

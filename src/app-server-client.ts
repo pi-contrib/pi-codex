@@ -9,6 +9,7 @@ const TERM_GRACE_MS = 1_000;
 const KILL_GRACE_MS = 2_000;
 const MAX_MODEL_PAGES = 10;
 export const MAX_OUTPUT_CHARS = 200_000;
+const MAX_DIFF_CHARS = 100_000;
 const STREAM_PREVIEW_CHARS = 1_200;
 
 /** Redact obvious credential shapes before showing any upstream text. */
@@ -44,6 +45,34 @@ export type CodexModelInfo = {
   isDefault: boolean;
   defaultReasoningEffort?: string;
   supportedReasoningEfforts: CodexReasoningEffortOption[];
+};
+
+export type ReviewTarget =
+  | { type: "uncommittedChanges" }
+  | { type: "baseBranch"; branch: string }
+  | { type: "commit"; sha: string; title?: string | null }
+  | { type: "custom"; instructions: string };
+
+export type PlanStepStatus = "pending" | "inProgress" | "completed";
+
+export type PlanStep = {
+  step: string;
+  status: PlanStepStatus;
+};
+
+export type TurnDiffSummary = {
+  diff: string;
+  files: string[];
+  added: number;
+  removed: number;
+};
+
+export type TokenUsageSummary = {
+  totalTokens: number;
+  inputTokens: number;
+  cachedInputTokens: number;
+  outputTokens: number;
+  reasoningOutputTokens: number;
 };
 
 export type FileUpdateChange = {
@@ -109,7 +138,10 @@ export type DelegationActivity = {
   model?: string;
   effort?: string;
   activities: string[];
+  plan: PlanStep[];
   preview?: string;
+  steerable?: boolean;
+  tokenUsage?: TokenUsageSummary;
 };
 
 export type DelegationResult = {
@@ -119,6 +151,11 @@ export type DelegationResult = {
   modelId?: string;
   effort?: string;
   activities: string[];
+  plan: PlanStep[];
+  diff?: TurnDiffSummary;
+  tokenUsage?: TokenUsageSummary;
+  steeredNotes: string[];
+  reviewTarget?: ReviewTarget;
   durationMs: number;
 };
 
@@ -141,6 +178,14 @@ export type RunTurnOptions = {
   onActivity?: ActivityHandler;
 };
 
+export type RunReviewOptions = {
+  target: ReviewTarget;
+  model?: string;
+  effort?: string;
+  signal?: AbortSignal;
+  onActivity?: ActivityHandler;
+};
+
 export function formatTurnStatus(status: string): string {
   switch (status) {
     case "completed":
@@ -152,6 +197,97 @@ export function formatTurnStatus(status: string): string {
     default:
       return "Unknown turn status";
   }
+}
+
+export function formatReviewTargetLabel(target: ReviewTarget): string {
+  switch (target.type) {
+    case "uncommittedChanges":
+      return "Code review: uncommitted changes";
+    case "baseBranch":
+      return `Code review: vs ${target.branch}`;
+    case "commit":
+      return target.title
+        ? `Code review: ${target.sha.slice(0, 8)} (${sanitizeExcerpt(target.title, 60)})`
+        : `Code review: commit ${target.sha.slice(0, 8)}`;
+    case "custom":
+      return `Code review: ${sanitizeExcerpt(target.instructions, 80)}`;
+  }
+}
+
+export function parseUnifiedDiffSummary(
+  rawDiff: string,
+): TurnDiffSummary | undefined {
+  const trimmed = rawDiff.trim();
+  if (!trimmed) return undefined;
+  const bounded =
+    rawDiff.length > MAX_DIFF_CHARS
+      ? `${rawDiff.slice(0, MAX_DIFF_CHARS)}\n[diff truncated]`
+      : rawDiff;
+  const fileSet = new Set<string>();
+  let added = 0;
+  let removed = 0;
+
+  for (const line of bounded.split("\n")) {
+    if (line.startsWith("diff --git ")) {
+      const match = /^diff --git a\/(.+?) b\/(.+)$/.exec(line);
+      if (match?.[2]) {
+        fileSet.add(match[2]);
+      }
+      continue;
+    }
+    if (line.startsWith("+++ ")) {
+      const candidate = line.slice(4).trim();
+      if (candidate && candidate !== "/dev/null") {
+        fileSet.add(candidate.replace(/^b\//, ""));
+      }
+      continue;
+    }
+    if (line.startsWith("--- ")) continue;
+    if (line.startsWith("+")) added += 1;
+    else if (line.startsWith("-")) removed += 1;
+  }
+
+  return {
+    diff: bounded,
+    files: [...fileSet],
+    added,
+    removed,
+  };
+}
+
+/** Describe a Codex webSearch item from its query or structured action. */
+export function describeWebSearch(item: Record<string, unknown>): string {
+  const query = typeof item.query === "string" ? item.query.trim() : "";
+  if (query) return sanitizeExcerpt(query, 80);
+  const action = item.action as
+    | {
+        type?: string;
+        query?: string;
+        queries?: string[];
+        url?: string;
+        pattern?: string;
+      }
+    | null
+    | undefined;
+  if (action) {
+    if (action.type === "search") {
+      const joined = (action.queries ?? [])
+        .filter((q) => typeof q === "string" && q.trim())
+        .join(", ");
+      const text = action.query?.trim() || joined;
+      if (text) return sanitizeExcerpt(text, 80);
+    }
+    if (action.type === "open_page" && action.url) {
+      return `open ${sanitizeExcerpt(action.url, 72)}`;
+    }
+    if (action.type === "find_in_page" && (action.pattern || action.url)) {
+      return sanitizeExcerpt(
+        `find "${action.pattern ?? ""}"${action.url ? ` in ${action.url}` : ""}`,
+        80,
+      );
+    }
+  }
+  return "the web";
 }
 
 function shortenPath(filePath: string, cwd: string): string {
@@ -370,6 +506,14 @@ type WireThreadStartResult = {
   sandbox?: Record<string, unknown>;
 };
 
+type WireTokenBreakdown = {
+  totalTokens?: number;
+  inputTokens?: number;
+  cachedInputTokens?: number;
+  outputTokens?: number;
+  reasoningOutputTokens?: number;
+};
+
 type TrackedAgentMessage = {
   text: string;
   phase: string | null;
@@ -399,14 +543,22 @@ export class CodexAppServerSession {
 
   // Active turn state
   private turnActive = false;
+  private activeTurnThreadId: string | undefined;
+  private activeTurnSteerable = false;
   private activeTurnWaiter: ActiveTurnWaiter | undefined;
   private activeModelLabel: string | undefined;
   private activeEffort: string | undefined;
   private currentApprovalHandler: ApprovalHandler | undefined;
   private currentActivityHandler: ActivityHandler | undefined;
   private currentCancelCallback: (() => void) | undefined;
+  private lastPhase: DelegationPhase = "starting";
+  private lastStatusText = "Starting Codex app-server";
 
   private activities: string[] = [];
+  private currentPlan: PlanStep[] = [];
+  private currentDiff: TurnDiffSummary | undefined;
+  private currentTokenUsage: TokenUsageSummary | undefined;
+  private steeredNotes: string[] = [];
   private readonly agentMessages = new Map<string, TrackedAgentMessage>();
   private readonly finalAnswerTexts: string[] = [];
   private lastAgentMessageText = "";
@@ -438,6 +590,15 @@ export class CodexAppServerSession {
 
   isRunningTurn(): boolean {
     return this.turnActive;
+  }
+
+  canSteerActiveTurn(): boolean {
+    return (
+      this.turnActive &&
+      this.activeTurnSteerable &&
+      this.activeTurnThreadId !== undefined &&
+      this.activeTurnWaiter?.turnId !== undefined
+    );
   }
 
   getDefaultModelId(): string | undefined {
@@ -553,14 +714,194 @@ export class CodexAppServerSession {
     }
   }
 
+  async steerTurn(text: string): Promise<void> {
+    const trimmed = text.trim();
+    if (!trimmed) return;
+    const threadId = this.activeTurnThreadId;
+    const expectedTurnId = this.activeTurnWaiter?.turnId;
+    if (
+      !this.turnActive ||
+      !this.activeTurnSteerable ||
+      !threadId ||
+      !expectedTurnId
+    ) {
+      throw new CodexAppServerError(
+        "No steerable Codex turn is currently active.",
+      );
+    }
+    const response = await this.request(
+      "turn/steer",
+      {
+        threadId,
+        expectedTurnId,
+        input: [{ type: "text", text: trimmed }],
+      },
+      this.startupTimeoutMs,
+    );
+    if (response.error) {
+      throw this.remoteError(response.error);
+    }
+    this.steeredNotes.push(trimmed);
+    this.activities.push(`↳ Steered: ${sanitizeExcerpt(trimmed, 100)}`);
+    this.emit(this.lastPhase, this.lastStatusText);
+  }
+
   async runTurn(
     task: string,
     options: RunTurnOptions,
   ): Promise<DelegationResult> {
+    return this.executeTurnLifecycle({
+      signal: options.signal,
+      onApproval: options.onApproval,
+      onActivity: options.onActivity,
+      steerable: true,
+      start: async () => {
+        if (!this.threadId) {
+          throw new CodexAppServerError("Codex thread is not initialized.");
+        }
+        const effectiveModelId = options.model ?? this.defaultModelId;
+        const modelInfo = this.findModel(effectiveModelId);
+        const effectiveEffort =
+          options.effort ??
+          (effectiveModelId === this.defaultModelId
+            ? this.defaultEffort
+            : undefined) ??
+          modelInfo?.defaultReasoningEffort;
+
+        this.activeModelLabel =
+          modelInfo?.displayName ?? effectiveModelId ?? this.defaultModelId;
+        this.activeEffort = effectiveEffort;
+        this.activeTurnThreadId = this.threadId;
+
+        const sandboxPolicy: Record<string, unknown> = options.readOnly
+          ? { type: "readOnly", networkAccess: false }
+          : (this.baselineSandboxPolicy ?? {
+              type: "workspaceWrite",
+              writableRoots: [this.cwd],
+              networkAccess: false,
+              excludeTmpdirEnvVar: false,
+              excludeSlashTmp: false,
+            });
+
+        this.emit("thinking", "Thinking");
+
+        const started = await this.request(
+          "turn/start",
+          {
+            threadId: this.threadId,
+            input: [{ type: "text", text: task }],
+            model: effectiveModelId ?? null,
+            effort: effectiveEffort ?? null,
+            approvalPolicy: "on-request",
+            approvalsReviewer: "user",
+            sandboxPolicy,
+          },
+          this.startupTimeoutMs,
+        );
+        if (started.error) {
+          throw this.remoteError(started.error);
+        }
+        const turnId = (started.result as { turn?: { id?: string } })?.turn?.id;
+        return {
+          turnId,
+          modelId: effectiveModelId,
+          effort: effectiveEffort,
+        };
+      },
+    });
+  }
+
+  async runReview(options: RunReviewOptions): Promise<DelegationResult> {
+    return this.executeTurnLifecycle({
+      signal: options.signal,
+      onApproval: async () => "decline",
+      onActivity: options.onActivity,
+      steerable: false,
+      reviewTarget: options.target,
+      start: async () => {
+        const effectiveModelId = options.model ?? this.defaultModelId;
+        const modelInfo = this.findModel(effectiveModelId);
+        const effectiveEffort =
+          options.effort ??
+          (effectiveModelId === this.defaultModelId
+            ? this.defaultEffort
+            : undefined) ??
+          modelInfo?.defaultReasoningEffort;
+
+        this.activeModelLabel =
+          modelInfo?.displayName ?? effectiveModelId ?? this.defaultModelId;
+        this.activeEffort = effectiveEffort;
+
+        this.emit("starting", "Starting isolated review thread");
+
+        const reviewThread = await this.request(
+          "thread/start",
+          {
+            cwd: this.cwd,
+            ephemeral: true,
+            approvalPolicy: "on-request",
+            approvalsReviewer: "user",
+            sandbox: "read-only",
+            ...(effectiveModelId ? { model: effectiveModelId } : {}),
+            ...(effectiveEffort
+              ? { config: { model_reasoning_effort: effectiveEffort } }
+              : {}),
+          },
+          this.startupTimeoutMs,
+        );
+        if (reviewThread.error) {
+          throw this.remoteError(reviewThread.error);
+        }
+        const reviewThreadId = (
+          reviewThread.result as WireThreadStartResult | undefined
+        )?.thread?.id;
+        if (!reviewThreadId) {
+          throw new CodexAppServerError(
+            "Codex app-server did not create a review thread.",
+          );
+        }
+
+        this.activeTurnThreadId = reviewThreadId;
+        this.emit("thinking", "Reviewing code");
+
+        const started = await this.request(
+          "review/start",
+          {
+            threadId: reviewThreadId,
+            target: options.target,
+            delivery: "inline",
+          },
+          this.startupTimeoutMs,
+        );
+        if (started.error) {
+          throw this.remoteError(started.error);
+        }
+        const turnId = (started.result as { turn?: { id?: string } })?.turn?.id;
+        return {
+          turnId,
+          modelId: effectiveModelId,
+          effort: effectiveEffort,
+        };
+      },
+    });
+  }
+
+  private async executeTurnLifecycle(config: {
+    signal?: AbortSignal;
+    onApproval: ApprovalHandler;
+    onActivity?: ActivityHandler;
+    steerable: boolean;
+    reviewTarget?: ReviewTarget;
+    start: () => Promise<{
+      turnId?: string;
+      modelId?: string;
+      effort?: string;
+    }>;
+  }): Promise<DelegationResult> {
     if (this.turnActive) {
       throw new CodexAppServerError("A Codex delegation is already running.");
     }
-    if (options.signal?.aborted) {
+    if (config.signal?.aborted) {
       throw new CodexAppServerError("Codex delegation was cancelled.", {
         cancelled: true,
       });
@@ -568,9 +909,15 @@ export class CodexAppServerSession {
 
     const startedAt = Date.now();
     this.turnActive = true;
-    this.currentApprovalHandler = options.onApproval;
-    this.currentActivityHandler = options.onActivity;
+    this.activeTurnThreadId = undefined;
+    this.activeTurnSteerable = config.steerable;
+    this.currentApprovalHandler = config.onApproval;
+    this.currentActivityHandler = config.onActivity;
     this.activities = [];
+    this.currentPlan = [];
+    this.currentDiff = undefined;
+    this.currentTokenUsage = undefined;
+    this.steeredNotes = [];
     this.agentMessages.clear();
     this.finalAnswerTexts.length = 0;
     this.lastAgentMessageText = "";
@@ -588,11 +935,12 @@ export class CodexAppServerSession {
       if (cancelRequested) return;
       cancelRequested = true;
       this.emit("cancelling", "Cancelling");
+      const threadId = this.activeTurnThreadId;
       const turnId = this.activeTurnWaiter?.turnId;
-      if (this.threadId && turnId) {
+      if (threadId && turnId) {
         void this.request(
           "turn/interrupt",
-          { threadId: this.threadId, turnId },
+          { threadId, turnId },
           this.cancelGraceMs,
         ).catch(() => {});
       }
@@ -603,68 +951,23 @@ export class CodexAppServerSession {
     };
 
     this.currentCancelCallback = triggerInterrupt;
-    options.signal?.addEventListener("abort", triggerInterrupt, { once: true });
+    config.signal?.addEventListener("abort", triggerInterrupt, { once: true });
 
     try {
-      await this.ensureConnected(options.onActivity, options.signal);
-      if (!this.threadId) {
-        throw new CodexAppServerError("Codex thread is not initialized.");
-      }
-
-      const effectiveModelId = options.model ?? this.defaultModelId;
-      const modelInfo = this.findModel(effectiveModelId);
-      const effectiveEffort =
-        options.effort ??
-        (effectiveModelId === this.defaultModelId
-          ? this.defaultEffort
-          : undefined) ??
-        modelInfo?.defaultReasoningEffort;
-
-      this.activeModelLabel =
-        modelInfo?.displayName ?? effectiveModelId ?? this.defaultModelId;
-      this.activeEffort = effectiveEffort;
-
-      const sandboxPolicy: Record<string, unknown> = options.readOnly
-        ? { type: "readOnly", networkAccess: false }
-        : (this.baselineSandboxPolicy ?? {
-            type: "workspaceWrite",
-            writableRoots: [this.cwd],
-            networkAccess: false,
-            excludeTmpdirEnvVar: false,
-            excludeSlashTmp: false,
-          });
-
-      this.emit("thinking", "Thinking");
+      await this.ensureConnected(config.onActivity, config.signal);
 
       const turnCompletedPromise = this.createTurnWaiter();
+      const { turnId, modelId, effort } = await config.start();
 
-      const started = await this.request(
-        "turn/start",
-        {
-          threadId: this.threadId,
-          input: [{ type: "text", text: task }],
-          model: effectiveModelId ?? null,
-          effort: effectiveEffort ?? null,
-          approvalPolicy: "on-request",
-          approvalsReviewer: "user",
-          sandboxPolicy,
-        },
-        this.startupTimeoutMs,
-      );
-      if (started.error) {
-        this.clearTurnWaiter();
-        throw this.remoteError(started.error);
+      if (turnId && this.activeTurnWaiter) {
+        this.activeTurnWaiter.turnId = turnId;
+        this.emit(this.lastPhase, this.lastStatusText);
       }
 
-      const startedTurn = (started.result as { turn?: { id?: string } })?.turn;
-      if (startedTurn?.id && this.activeTurnWaiter) {
-        this.activeTurnWaiter.turnId = startedTurn.id;
-      }
-
-      if (cancelRequested && this.threadId && startedTurn?.id) {
+      if (cancelRequested && this.activeTurnThreadId && turnId) {
         void this.request(
           "turn/interrupt",
-          { threadId: this.threadId, turnId: startedTurn.id },
+          { threadId: this.activeTurnThreadId, turnId },
           this.cancelGraceMs,
         ).catch(() => {});
       }
@@ -677,7 +980,7 @@ export class CodexAppServerSession {
 
       if (
         cancelRequested ||
-        options.signal?.aborted ||
+        config.signal?.aborted ||
         completedTurn.status === "interrupted"
       ) {
         throw new CodexAppServerError("Codex delegation was cancelled.", {
@@ -706,9 +1009,14 @@ export class CodexAppServerSession {
         text,
         status: completedTurn.status,
         model: this.activeModelLabel,
-        modelId: effectiveModelId,
-        effort: this.activeEffort,
+        modelId,
+        effort,
         activities: [...this.activities],
+        plan: [...this.currentPlan],
+        diff: this.currentDiff,
+        tokenUsage: this.currentTokenUsage,
+        steeredNotes: [...this.steeredNotes],
+        reviewTarget: config.reviewTarget,
         durationMs: completedTurn.durationMs ?? Date.now() - startedAt,
       };
     } catch (error) {
@@ -717,7 +1025,7 @@ export class CodexAppServerSession {
         cancelGraceTimer = undefined;
       }
       this.clearTurnWaiter();
-      if (cancelRequested || options.signal?.aborted) {
+      if (cancelRequested || config.signal?.aborted) {
         throw new CodexAppServerError("Codex delegation was cancelled.", {
           cancelled: true,
         });
@@ -725,10 +1033,12 @@ export class CodexAppServerSession {
       if (error instanceof CodexAppServerError) throw error;
       throw safeError(errorMessage(error));
     } finally {
-      options.signal?.removeEventListener("abort", triggerInterrupt);
+      config.signal?.removeEventListener("abort", triggerInterrupt);
       if (cancelGraceTimer !== undefined) clearTimeout(cancelGraceTimer);
       this.clearTurnWaiter();
       this.turnActive = false;
+      this.activeTurnThreadId = undefined;
+      this.activeTurnSteerable = false;
       this.currentApprovalHandler = undefined;
       this.currentActivityHandler = undefined;
       this.currentCancelCallback = undefined;
@@ -758,6 +1068,7 @@ export class CodexAppServerSession {
     this.child = undefined;
     this.exitPromise = undefined;
     this.threadId = undefined;
+    this.activeTurnThreadId = undefined;
     this.baselineSandboxPolicy = undefined;
     this.lines?.close();
     this.lines = undefined;
@@ -1077,6 +1388,14 @@ export class CodexAppServerSession {
         ? (params as Record<string, unknown>)
         : {};
 
+    if (
+      typeof record.threadId === "string" &&
+      this.activeTurnThreadId &&
+      record.threadId !== this.activeTurnThreadId
+    ) {
+      return;
+    }
+
     if (method === "turn/completed") {
       const turn = record.turn as TurnPayload | undefined;
       if (!turn || !this.activeTurnWaiter) return;
@@ -1090,6 +1409,51 @@ export class CodexAppServerSession {
       const waiter = this.activeTurnWaiter;
       this.clearTurnWaiter();
       waiter.resolve(turn);
+      return;
+    }
+
+    if (method === "turn/plan/updated") {
+      const rawPlan = Array.isArray(record.plan) ? record.plan : [];
+      const nextPlan: PlanStep[] = [];
+      for (const entry of rawPlan) {
+        if (!entry || typeof entry !== "object") continue;
+        const stepObj = entry as { step?: unknown; status?: unknown };
+        if (typeof stepObj.step !== "string" || !stepObj.step.trim()) continue;
+        const status: PlanStepStatus =
+          stepObj.status === "completed" || stepObj.status === "inProgress"
+            ? stepObj.status
+            : "pending";
+        nextPlan.push({
+          step: sanitizeExcerpt(stepObj.step, 100),
+          status,
+        });
+      }
+      this.currentPlan = nextPlan;
+      this.emit(this.lastPhase, this.lastStatusText);
+      return;
+    }
+
+    if (method === "turn/diff/updated") {
+      if (typeof record.diff === "string") {
+        this.currentDiff = parseUnifiedDiffSummary(record.diff);
+      }
+      return;
+    }
+
+    if (method === "thread/tokenUsage/updated") {
+      const tokenUsage = record.tokenUsage as
+        | { last?: WireTokenBreakdown; total?: WireTokenBreakdown }
+        | undefined;
+      const breakdown = tokenUsage?.last ?? tokenUsage?.total;
+      if (breakdown && typeof breakdown.totalTokens === "number") {
+        this.currentTokenUsage = {
+          totalTokens: breakdown.totalTokens,
+          inputTokens: breakdown.inputTokens ?? 0,
+          cachedInputTokens: breakdown.cachedInputTokens ?? 0,
+          outputTokens: breakdown.outputTokens ?? 0,
+          reasoningOutputTokens: breakdown.reasoningOutputTokens ?? 0,
+        };
+      }
       return;
     }
 
@@ -1143,6 +1507,11 @@ export class CodexAppServerSession {
       const item = record.item as Record<string, unknown> | undefined;
       if (!item || typeof item.type !== "string") return;
       const itemId = String(item.id ?? "");
+
+      if (item.type === "enteredReviewMode") {
+        this.emit("thinking", "Reviewing code");
+        return;
+      }
 
       if (item.type === "reasoning") {
         if (itemId && !this.reasoningStartTimes.has(itemId)) {
@@ -1202,11 +1571,7 @@ export class CodexAppServerSession {
       }
 
       if (item.type === "webSearch") {
-        const query =
-          typeof item.query === "string"
-            ? sanitizeExcerpt(item.query, 80)
-            : "web";
-        this.emit("tool", `Searching: ${query}`);
+        this.emit("tool", `Searching: ${describeWebSearch(item)}`);
         return;
       }
 
@@ -1224,6 +1589,21 @@ export class CodexAppServerSession {
       const itemId = String(item.id ?? "");
       if (itemId && this.finalizedItems.has(itemId)) return;
       if (itemId) this.finalizedItems.add(itemId);
+
+      if (item.type === "exitedReviewMode") {
+        const reviewText = typeof item.review === "string" ? item.review : "";
+        if (reviewText.trim()) {
+          const bounded =
+            reviewText.length > MAX_OUTPUT_CHARS
+              ? reviewText.slice(0, MAX_OUTPUT_CHARS)
+              : reviewText;
+          this.finalAnswerTexts.push(bounded);
+          this.lastAgentMessageText = bounded;
+          this.activePreviewText = bounded;
+          this.emit("message", "Responding");
+        }
+        return;
+      }
 
       if (item.type === "reasoning") {
         const startedMs =
@@ -1330,12 +1710,9 @@ export class CodexAppServerSession {
       }
 
       if (item.type === "webSearch") {
-        const query =
-          typeof item.query === "string"
-            ? sanitizeExcerpt(item.query, 80)
-            : "web search";
-        this.activities.push(`● Searched (${query})`);
-        this.emit("tool", `Searched: ${query}`);
+        const label = describeWebSearch(item);
+        this.activities.push(`● Searched (${label})`);
+        this.emit("tool", `Searched: ${label}`);
         return;
       }
 
@@ -1359,6 +1736,8 @@ export class CodexAppServerSession {
   }
 
   private emit(phase: DelegationPhase, text: string): void {
+    this.lastPhase = phase;
+    this.lastStatusText = text;
     const preview =
       this.activePreviewText.length > 0
         ? this.activePreviewText.slice(-STREAM_PREVIEW_CHARS)
@@ -1369,7 +1748,10 @@ export class CodexAppServerSession {
       model: this.activeModelLabel,
       effort: this.activeEffort,
       activities: [...this.activities],
+      plan: [...this.currentPlan],
       preview,
+      steerable: this.canSteerActiveTurn(),
+      tokenUsage: this.currentTokenUsage,
     });
   }
 
