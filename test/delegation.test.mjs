@@ -10,6 +10,7 @@ import {
 } from "../src/app-server-client.ts";
 import {
   buildContextContent,
+  buildPiContextPreamble,
   CUSTOM_MESSAGE_TYPE,
   createCodexExtension,
   formatBoundedDiffMarkdown,
@@ -28,6 +29,18 @@ const mockSessionOptions = {
   turnTimeoutMs: 5_000,
   cancelGraceMs: 1_000,
 };
+
+const KEY = { down: "\x1b[B", enter: "\r", esc: "\x1b" };
+
+/** Press keys on a custom component (strings) or run a callback with it. */
+async function runScript(component, script) {
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  if (typeof script === "function") {
+    await script(component);
+    return;
+  }
+  for (const key of script) component.handleInput(key);
+}
 
 test("formatApprovalDetails extracts commands, cached file diffs, permissions, and redacts tokens", () => {
   const cwd = "/workspace/app";
@@ -240,6 +253,7 @@ test("extension /codex keeps model & effort sticky across reset and tree rewinds
 
   const selectCalls = [];
   const queuedChoices = [];
+  const settingsScripts = [];
   const theme = {
     fg: (_c, t) => t,
     bg: (_c, t) => t,
@@ -276,6 +290,10 @@ test("extension /codex keeps model & effort sticky across reset and tree rewinds
             component?.dispose?.();
             resolve(value);
           });
+          if (component.render(100).join("\n").includes("Codex settings")) {
+            const script = settingsScripts.shift() ?? [KEY.esc];
+            void runScript(component, script);
+          }
         });
       },
     },
@@ -299,12 +317,14 @@ test("extension /codex keeps model & effort sticky across reset and tree rewinds
       /cmdApproval=decline: --literal/,
     );
 
-    // 2. Switch reasoning effort to high via /codex menu.
-    queuedChoices.push(
-      (opt) => opt === "Switch reasoning effort...",
-      (opt) => opt.startsWith("high"),
-    );
+    // 2. Cycle reasoning effort default → low → medium → high on the
+    //    persistent settings screen; Esc returns to the action menu.
+    queuedChoices.push((opt) => opt === "Settings...", undefined);
+    settingsScripts.push([KEY.down, KEY.enter, KEY.enter, KEY.enter, KEY.esc]);
+    const menuCallsBefore = selectCalls.length;
     await registeredCommand.handler("", baseCtx);
+    assert.equal(selectCalls.length - menuCallsBefore, 2);
+    assert.match(selectCalls.at(-1).title, /^Codex · GPT-5\.4 \(high\) · Ask/);
 
     // 3. Tool call with single-turn model/effort override does NOT mutate sticky gpt-5.4/high.
     const toolOverride = await registeredTool.execute(
@@ -326,8 +346,9 @@ test("extension /codex keeps model & effort sticky across reset and tree rewinds
     );
 
     // 4. Reset session via menu + tree rewind: sticky effort=high persists!
-    queuedChoices.push((opt) => opt === "Reset session");
+    queuedChoices.push((opt) => opt === "Reset session", undefined);
     await registeredCommand.handler("", baseCtx);
+    assert.match(selectCalls.at(-1).title, /GPT-5\.4 \(high\) · Ask · idle$/);
     await handlers.get("session_tree")?.(
       { oldLeafId: "a", newLeafId: "b" },
       baseCtx,
@@ -339,9 +360,11 @@ test("extension /codex keeps model & effort sticky across reset and tree rewinds
       /Turn 1 .*gpt-5\.4\/high sandbox=workspaceWrite net=true/,
     );
 
-    // 5. Toggle Read-only via menu: subsequent run enforces readOnly offline sandbox + auto-decline.
-    queuedChoices.push((opt) => opt.includes("switch to Read-only"));
+    // 5. Toggle Read-only via settings: subsequent run enforces readOnly offline sandbox + auto-decline.
+    queuedChoices.push((opt) => opt === "Settings...", undefined);
+    settingsScripts.push([KEY.down, KEY.down, KEY.enter, KEY.esc]);
     await registeredCommand.handler("", baseCtx);
+    assert.match(selectCalls.at(-1).title, / · Read-only · /);
     const selectCountBefore = selectCalls.length;
     await registeredCommand.handler("[need-cmd-approval] audit", baseCtx);
     assert.equal(selectCalls.length, selectCountBefore);
@@ -477,5 +500,272 @@ test("CodexAppServerSession supports isolated read-only runReview, mid-turn stee
     );
   } finally {
     await session.close();
+  }
+});
+
+test("buildPiContextPreamble renders a bounded, redacted transcript and skips earlier Codex delegations", () => {
+  const messages = [
+    { role: "compactionSummary", summary: "We set up the repo.", timestamp: 1 },
+    { role: "user", content: "Why does login fail?", timestamp: 2 },
+    {
+      role: "assistant",
+      timestamp: 3,
+      content: [
+        { type: "thinking", thinking: "private reasoning" },
+        { type: "text", text: "Let me check auth.ts." },
+        { type: "toolCall", name: "read", arguments: { path: "src/auth.ts" } },
+        { type: "toolCall", name: "codex", arguments: { task: "old" } },
+      ],
+    },
+    {
+      role: "toolResult",
+      toolName: "read",
+      timestamp: 4,
+      content: [
+        {
+          type: "text",
+          text: "const key = 'sk-proj-abcdefghijklmnop'; // Bearer abc.def",
+        },
+      ],
+    },
+    {
+      role: "toolResult",
+      toolName: "codex",
+      timestamp: 5,
+      content: [{ type: "text", text: "OLD CODEX RESULT" }],
+    },
+    {
+      role: "custom",
+      customType: CUSTOM_MESSAGE_TYPE,
+      timestamp: 6,
+      content: "OLD SLASH RESULT",
+    },
+    {
+      role: "bashExecution",
+      command: "npm test",
+      output: "1 failing",
+      exitCode: 1,
+      timestamp: 7,
+    },
+    {
+      role: "user",
+      content: [
+        { type: "text", text: "Token expiry is wrong" },
+        { type: "image" },
+      ],
+      timestamp: 8,
+    },
+  ];
+
+  const full = buildPiContextPreamble(messages);
+  assert.ok(full);
+  assert.match(
+    full.text,
+    /^<pi_conversation>\nBackground from the user's Pi coding session/,
+  );
+  assert.match(
+    full.text,
+    /Summary of earlier conversation:\nWe set up the repo\./,
+  );
+  assert.match(full.text, /User:\nWhy does login fail\?/);
+  assert.match(
+    full.text,
+    /Pi:\nLet me check auth\.ts\.\n→ read \{"path":"src\/auth\.ts"\}/,
+  );
+  assert.match(
+    full.text,
+    /← read result:\nconst key = 'sk-<redacted>'; \/\/ Bearer <redacted>/,
+  );
+  assert.match(full.text, /User ran \$ npm test \(exit 1\):\n1 failing/);
+  assert.match(full.text, /Token expiry is wrong\n\[image\]/);
+  assert.doesNotMatch(
+    full.text,
+    /private reasoning|OLD CODEX RESULT|OLD SLASH RESULT|"task":"old"|abcdefghijklmnop/,
+  );
+  assert.equal(full.messageCount, 6);
+  assert.equal(full.omittedCount, 0);
+  assert.equal(full.latestTimestamp, 8);
+
+  // Only messages newer than what the warm session already saw.
+  const delta = buildPiContextPreamble(messages, { sinceTimestamp: 7 });
+  assert.equal(delta?.messageCount, 1);
+  assert.match(
+    delta?.text ?? "",
+    /continues the Pi context shared with you earlier/,
+  );
+  assert.equal(
+    buildPiContextPreamble(messages, { sinceTimestamp: 8 }),
+    undefined,
+  );
+
+  // Newest messages win when the budget is tight.
+  const tight = buildPiContextPreamble(messages, { maxChars: 60 });
+  assert.equal(tight?.messageCount, 1);
+  assert.match(tight?.text ?? "", /\[5 earlier messages omitted\]/);
+  assert.match(tight?.text ?? "", /Token expiry is wrong/);
+});
+
+test("the /codex Share Pi conversation setting shares context once per warm thread; the tool opts in per call and reviews stay isolated", async () => {
+  const handlers = new Map();
+  const sent = [];
+  let command;
+  let tool;
+  createCodexExtension(mockSessionOptions)({
+    on(event, handler) {
+      handlers.set(event, handler);
+      return () => {};
+    },
+    registerMessageRenderer() {},
+    registerTool(value) {
+      tool = value;
+    },
+    registerCommand(_name, options) {
+      command = options;
+    },
+    sendMessage(message) {
+      sent.push(message);
+    },
+  });
+
+  const piMessages = [
+    {
+      role: "user",
+      content: "The cache key ignores the tenant id.",
+      timestamp: 10,
+    },
+    {
+      role: "assistant",
+      content: [{ type: "text", text: "Agreed, see cache.ts line 40." }],
+      timestamp: 11,
+    },
+  ];
+  const queued = [];
+  const settingsScripts = [];
+  const theme = { fg: (_c, t) => t, bg: (_c, t) => t, bold: (t) => t };
+  const ctx = {
+    cwd: process.cwd(),
+    mode: "tui",
+    hasUI: true,
+    signal: undefined,
+    sessionManager: {
+      buildSessionProjection: () => ({ messages: [...piMessages] }),
+    },
+    ui: {
+      notify() {},
+      async select(_title, options) {
+        if (queued.length === 0) return options[0];
+        const matcher = queued.shift();
+        return matcher ? options.find(matcher) : undefined;
+      },
+      async input() {
+        return undefined;
+      },
+      async editor() {
+        return undefined;
+      },
+      custom(factory) {
+        return new Promise((resolve) => {
+          let component;
+          component = factory(
+            { requestRender() {} },
+            theme,
+            { matches: () => false },
+            (value) => {
+              component?.dispose?.();
+              resolve(value);
+            },
+          );
+          if (component.render(100).join("\n").includes("Codex settings")) {
+            const script = settingsScripts.shift() ?? [KEY.esc];
+            void runScript(component, script);
+          }
+        });
+      },
+    },
+  };
+
+  try {
+    // Off by default: only the task is sent.
+    await command.handler("plain task", ctx);
+    assert.doesNotMatch(sent[0].details.responseText, /pi_conversation/);
+    assert.equal(sent[0].details.contextMessages, undefined);
+
+    // Turn on "Share Pi conversation" in Settings.
+    queued.push((o) => o === "Settings...", null);
+    settingsScripts.push([KEY.down, KEY.down, KEY.down, KEY.enter, KEY.esc]);
+    await command.handler("", ctx);
+
+    await command.handler("fix the cache key", ctx);
+    const first = sent[1].details;
+    assert.match(first.responseText, /<pi_conversation>/);
+    assert.match(first.responseText, /The cache key ignores the tenant id\./);
+    assert.match(first.responseText, /Task:\nfix the cache key$/);
+    assert.equal(first.contextMessages, 2);
+    assert.equal(first.task, "fix the cache key");
+    assert.match(sent[1].content, /Task: fix the cache key\n/);
+
+    // The warm thread already has those messages: only the new one is sent.
+    piMessages.push({
+      role: "user",
+      content: "Also add a regression test.",
+      timestamp: 12,
+    });
+    await command.handler("continue", ctx);
+    const second = sent[2].details;
+    assert.match(second.responseText, /continues the Pi context/);
+    assert.match(second.responseText, /Also add a regression test\./);
+    assert.doesNotMatch(second.responseText, /tenant id/);
+    assert.equal(second.contextMessages, 1);
+
+    // Nothing new: no preamble at all.
+    await command.handler("again", ctx);
+    assert.doesNotMatch(sent[3].details.responseText, /pi_conversation/);
+
+    // After a reset the fresh thread gets the full window again.
+    queued.push((o) => o === "Reset session", null);
+    await command.handler("", ctx);
+    await command.handler("after reset", ctx);
+    assert.match(
+      sent[4].details.responseText,
+      /tenant id[\s\S]*regression test/,
+    );
+
+    // Tool: context: false overrides the sticky setting.
+    const quiet = await tool.execute(
+      "c1",
+      { task: "no ctx", context: false },
+      undefined,
+      undefined,
+      ctx,
+    );
+    assert.doesNotMatch(quiet.content[0].text, /pi_conversation/);
+    assert.equal(quiet.details.contextMessages, undefined);
+
+    // Tool: context: true on a fresh thread shares the full window.
+    const loud = await tool.execute(
+      "c2",
+      { task: "with ctx", context: true, newSession: true },
+      undefined,
+      undefined,
+      ctx,
+    );
+    assert.match(loud.content[0].text, /<pi_conversation>[\s\S]*tenant id/);
+    assert.equal(loud.details.contextMessages, 3);
+
+    // Reviews never carry the Pi conversation.
+    const review = await tool.execute(
+      "c3",
+      { review: { target: "uncommittedChanges" }, context: true },
+      undefined,
+      undefined,
+      ctx,
+    );
+    assert.equal(review.isError, undefined);
+    assert.equal(review.details.contextMessages, undefined);
+  } finally {
+    await handlers.get("session_shutdown")?.(
+      { type: "session_shutdown", reason: "quit" },
+      ctx,
+    );
   }
 });

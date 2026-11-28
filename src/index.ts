@@ -8,6 +8,7 @@ import {
   defineTool,
   type ExtensionAPI,
   type ExtensionCommandContext,
+  type ExtensionContext,
   type ExtensionToolContext,
   formatSize,
   getMarkdownTheme,
@@ -21,6 +22,12 @@ import {
   type Component,
   Container,
   Markdown,
+  type SelectItem,
+  SelectList,
+  type SelectListTheme,
+  type SettingItem,
+  SettingsList,
+  type SettingsListTheme,
   Spacer,
   Text,
   type TUI,
@@ -40,6 +47,7 @@ import {
   formatTurnStatus,
   type PlanStep,
   type ReviewTarget,
+  redactSecrets,
   type TokenUsageSummary,
   type TurnDiffSummary,
 } from "./app-server-client.ts";
@@ -113,6 +121,12 @@ const codexParameters = Type.Object({
       description: "Reset the warm Codex thread before running this task.",
     }),
   ),
+  context: Type.Optional(
+    Type.Boolean({
+      description:
+        "Share the recent Pi conversation with Codex as background (bounded and redacted). Defaults to the sticky /codex context setting.",
+    }),
+  ),
 });
 
 type DelegationContext = Pick<
@@ -144,6 +158,8 @@ export type CodexDelegationDetails = {
   diff?: TurnDiffSummary;
   tokenUsage?: TokenUsageSummary;
   steeredNotes?: string[];
+  contextMessages?: number;
+  contextOmitted?: number;
   responseText: string;
   durationMs?: number;
   readOnly?: boolean;
@@ -271,6 +287,178 @@ export function truncateForLlm(text: string): string {
   });
   if (!truncated.truncated) return truncated.content;
   return `${truncated.content}\n\n[Output truncated: ${truncated.outputLines} of ${truncated.totalLines} lines (${formatSize(truncated.outputBytes)} of ${formatSize(truncated.totalBytes)})]`;
+}
+
+export const PI_CONTEXT_MAX_CHARS = 24_000;
+const PI_CONTEXT_MESSAGE_CHARS = 4_000;
+const PI_CONTEXT_TOOL_RESULT_CHARS = 1_500;
+const PI_CONTEXT_TOOL_ARGS_CHARS = 200;
+
+/** Minimal structural view of Pi's model-visible messages. */
+type PiContextMessage = {
+  role?: string;
+  content?: unknown;
+  timestamp?: number;
+  toolName?: string;
+  customType?: string;
+  command?: string;
+  output?: string;
+  exitCode?: number;
+  summary?: string;
+};
+
+export type PiContextPreamble = {
+  text: string;
+  messageCount: number;
+  omittedCount: number;
+  latestTimestamp?: number;
+};
+
+function clip(text: string, max: number): string {
+  const trimmed = text.trim();
+  return trimmed.length > max
+    ? `${trimmed.slice(0, max)}\n[… ${trimmed.length - max} more chars]`
+    : trimmed;
+}
+
+function contentText(content: unknown): string {
+  if (typeof content === "string") return content;
+  if (!Array.isArray(content)) return "";
+  return content
+    .map((part) => {
+      const block = part as { type?: string; text?: string };
+      if (block.type === "text") return block.text ?? "";
+      if (block.type === "image") return "[image]";
+      return "";
+    })
+    .filter(Boolean)
+    .join("\n");
+}
+
+/** Render one Pi message as transcript text; undefined to skip it. */
+function renderPiMessage(message: PiContextMessage): string | undefined {
+  switch (message.role) {
+    case "user": {
+      const text = contentText(message.content);
+      return text.trim()
+        ? `User:\n${clip(text, PI_CONTEXT_MESSAGE_CHARS)}`
+        : undefined;
+    }
+    case "assistant": {
+      const parts: string[] = [];
+      for (const part of Array.isArray(message.content)
+        ? message.content
+        : []) {
+        const block = part as {
+          type?: string;
+          text?: string;
+          name?: string;
+          arguments?: unknown;
+        };
+        if (block.type === "text" && block.text?.trim()) {
+          parts.push(clip(block.text, PI_CONTEXT_MESSAGE_CHARS));
+        } else if (block.type === "toolCall" && block.name !== "codex") {
+          const args = clip(
+            JSON.stringify(block.arguments ?? {}),
+            PI_CONTEXT_TOOL_ARGS_CHARS,
+          ).replace(/\n\[… \d+ more chars\]$/, "…");
+          parts.push(`→ ${block.name ?? "tool"} ${args}`);
+        }
+      }
+      return parts.length > 0 ? `Pi:\n${parts.join("\n")}` : undefined;
+    }
+    case "toolResult": {
+      if (message.toolName === "codex") return undefined;
+      const text = contentText(message.content);
+      return text.trim()
+        ? `← ${message.toolName ?? "tool"} result:\n${clip(text, PI_CONTEXT_TOOL_RESULT_CHARS)}`
+        : undefined;
+    }
+    case "bashExecution": {
+      const exit =
+        typeof message.exitCode === "number"
+          ? ` (exit ${message.exitCode})`
+          : "";
+      return `User ran $ ${message.command ?? ""}${exit}:\n${clip(message.output ?? "", PI_CONTEXT_TOOL_RESULT_CHARS)}`;
+    }
+    case "custom": {
+      if (message.customType === CUSTOM_MESSAGE_TYPE) return undefined;
+      const text = contentText(message.content);
+      return text.trim()
+        ? `Note (${message.customType ?? "extension"}):\n${clip(text, PI_CONTEXT_TOOL_RESULT_CHARS)}`
+        : undefined;
+    }
+    case "compactionSummary":
+    case "branchSummary":
+      return message.summary?.trim()
+        ? `Summary of earlier conversation:\n${clip(message.summary, PI_CONTEXT_MESSAGE_CHARS)}`
+        : undefined;
+    default:
+      return undefined;
+  }
+}
+
+/**
+ * Build a bounded, redacted transcript of the Pi conversation (newest messages
+ * win) to hand Codex as background. Messages at or before `sinceTimestamp`
+ * were already shared with the warm session and are skipped. Earlier Codex
+ * delegations are omitted because Codex already has them.
+ */
+export function buildPiContextPreamble(
+  messages: readonly unknown[],
+  options: { maxChars?: number; sinceTimestamp?: number } = {},
+): PiContextPreamble | undefined {
+  const maxChars = options.maxChars ?? PI_CONTEXT_MAX_CHARS;
+  const fresh = (messages as PiContextMessage[]).filter(
+    (message) =>
+      options.sinceTimestamp === undefined ||
+      typeof message.timestamp !== "number" ||
+      message.timestamp > options.sinceTimestamp,
+  );
+  const rendered: string[] = [];
+  let used = 0;
+  let omitted = 0;
+  let latestTimestamp: number | undefined;
+  for (let i = fresh.length - 1; i >= 0; i -= 1) {
+    const message = fresh[i];
+    const text = renderPiMessage(message);
+    if (typeof message.timestamp === "number") {
+      latestTimestamp = Math.max(latestTimestamp ?? 0, message.timestamp);
+    }
+    if (!text) continue;
+    if (used + text.length > maxChars) {
+      omitted = fresh
+        .slice(0, i + 1)
+        .filter((m) => renderPiMessage(m) !== undefined).length;
+      break;
+    }
+    rendered.unshift(redactSecrets(text));
+    used += text.length + 2;
+  }
+  if (rendered.length === 0) return undefined;
+  const header = [
+    "Background from the user's Pi coding session (another coding agent working in this same repository). Use it for context only; the task that follows is what to do.",
+    options.sinceTimestamp !== undefined
+      ? "This continues the Pi context shared with you earlier in this session."
+      : undefined,
+    omitted > 0 ? `[${omitted} earlier messages omitted]` : undefined,
+  ]
+    .filter(Boolean)
+    .join("\n");
+  return {
+    text: `<pi_conversation>\n${header}\n\n${rendered.join("\n\n")}\n</pi_conversation>`,
+    messageCount: rendered.length,
+    omittedCount: omitted,
+    latestTimestamp,
+  };
+}
+
+/** Prefix the task with shared Pi context, if any. */
+export function withPiContext(
+  task: string,
+  preamble: PiContextPreamble | undefined,
+): string {
+  return preamble ? `${preamble.text}\n\nTask:\n${task}` : task;
 }
 
 const APPROVAL_CHOICES: ReadonlyArray<{
@@ -528,6 +716,263 @@ class CodexLivePanel implements Component {
   }
 }
 
+const MENU_ACTIONS = [
+  "Delegate task...",
+  "Run code review...",
+  "Settings...",
+] as const;
+const RESET_ACTION = "Reset session";
+
+const DEFAULT_VALUE = "default";
+const PERMISSION_LABELS = { ask: "Ask", readOnly: "Read-only" } as const;
+const PERMISSION_DESCRIPTIONS = {
+  ask: "Ask: Codex runs in its workspace sandbox and Pi shows its approval requests.",
+  readOnly:
+    "Read-only: offline read-only sandbox; approval requests are declined automatically.",
+} as const;
+
+type SettingsSnapshot = {
+  modelId?: string;
+  effort?: string;
+  readOnly: boolean;
+  shareContext: boolean;
+};
+
+export type SettingsBindings = {
+  current: () => SettingsSnapshot;
+  setModel: (modelId: string) => void;
+  setEffort: (effort: string | undefined) => void;
+  setReadOnly: (readOnly: boolean) => void;
+  setShareContext: (enabled: boolean) => void;
+};
+
+function settingsListTheme(theme: Theme): SettingsListTheme {
+  return {
+    label: (text, selected) => (selected ? theme.fg("accent", text) : text),
+    value: (text, selected) =>
+      selected ? theme.fg("accent", text) : theme.fg("muted", text),
+    description: (text) => theme.fg("dim", text),
+    cursor: theme.fg("accent", "→ "),
+    hint: (text) => theme.fg("dim", text),
+  };
+}
+
+function selectListTheme(theme: Theme): SelectListTheme {
+  return {
+    selectedPrefix: (text) => theme.fg("accent", text),
+    selectedText: (text) => theme.fg("accent", text),
+    description: (text) => theme.fg("muted", text),
+    scrollInfo: (text) => theme.fg("muted", text),
+    noMatch: (text) => theme.fg("muted", text),
+  };
+}
+
+/** Titled picker shown as a SettingsList submenu (Esc returns to the list). */
+class PickerSubmenu extends Container {
+  private readonly list: SelectList;
+
+  constructor(
+    theme: Theme,
+    title: string,
+    description: string,
+    items: SelectItem[],
+    currentValue: string,
+    onSelect: (value: string) => void,
+    onCancel: () => void,
+  ) {
+    super();
+    this.addChild(new Text(theme.bold(theme.fg("accent", title)), 0, 0));
+    this.addChild(new Spacer(1));
+    this.addChild(new Text(theme.fg("muted", description), 0, 0));
+    this.addChild(new Spacer(1));
+    this.list = new SelectList(
+      items,
+      Math.min(Math.max(items.length, 1), 10),
+      selectListTheme(theme),
+      { minPrimaryColumnWidth: 12, maxPrimaryColumnWidth: 32 },
+    );
+    const index = items.findIndex((item) => item.value === currentValue);
+    if (index >= 0) this.list.setSelectedIndex(index);
+    this.list.onSelect = (item) => onSelect(item.value);
+    this.list.onCancel = onCancel;
+    this.addChild(this.list);
+    this.addChild(new Spacer(1));
+    this.addChild(
+      new Text(theme.fg("dim", "  Enter to select · Esc to go back"), 0, 0),
+    );
+  }
+
+  handleInput(data: string): void {
+    this.list.handleInput(data);
+  }
+}
+
+function modelValueLabel(
+  session: CodexAppServerSession,
+  modelId: string | undefined,
+): string {
+  const id = modelId ?? session.getDefaultModelId();
+  const name = session.getModelDisplayName(id) ?? DEFAULT_VALUE;
+  return id === session.getDefaultModelId() ? `Default (${name})` : name;
+}
+
+function effortOptions(
+  session: CodexAppServerSession,
+  modelId: string | undefined,
+): { values: string[]; describe: (value: string) => string } {
+  const info = session.findModel(modelId ?? session.getDefaultModelId());
+  const supported = info?.supportedReasoningEfforts ?? [];
+  const fallback = info?.defaultReasoningEffort ?? session.getDefaultEffort();
+  return {
+    values: [DEFAULT_VALUE, ...supported.map((option) => option.effort)],
+    describe: (value) => {
+      if (value === DEFAULT_VALUE) {
+        return `How hard Codex reasons per turn. Default follows the model${fallback ? ` (${fallback})` : ""}.`;
+      }
+      const option = supported.find((entry) => entry.effort === value);
+      return option?.description
+        ? `${value}: ${option.description}`
+        : `How hard Codex reasons per turn (${value}).`;
+    },
+  };
+}
+
+/**
+ * Persistent `/codex` settings screen built on Pi's SettingsList idiom:
+ * Enter/Space cycles simple values in place, Model opens a picker, and
+ * nothing closes until Esc.
+ */
+export function createSettingsPanel(
+  tui: TUI,
+  theme: Theme,
+  session: CodexAppServerSession,
+  bindings: SettingsBindings,
+  onClose: () => void,
+): Component & { capturesViewportInput?: boolean } {
+  const state = bindings.current();
+  let efforts = effortOptions(session, state.modelId);
+  const initialEffort = state.effort ?? DEFAULT_VALUE;
+
+  const effortItem: SettingItem = {
+    id: "effort",
+    label: "Reasoning effort",
+    description: efforts.describe(initialEffort),
+    currentValue: initialEffort,
+    values: efforts.values,
+  };
+  const permissionItem: SettingItem = {
+    id: "permissions",
+    label: "Permissions",
+    description: state.readOnly
+      ? PERMISSION_DESCRIPTIONS.readOnly
+      : PERMISSION_DESCRIPTIONS.ask,
+    currentValue: state.readOnly
+      ? PERMISSION_LABELS.readOnly
+      : PERMISSION_LABELS.ask,
+    values: [PERMISSION_LABELS.ask, PERMISSION_LABELS.readOnly],
+  };
+
+  const items: SettingItem[] = [
+    {
+      id: "model",
+      label: "Model",
+      description:
+        "Model for Codex turns. Default follows your Codex configuration.",
+      currentValue: modelValueLabel(session, state.modelId),
+      submenu: (_value, done) => {
+        const current =
+          bindings.current().modelId ?? session.getDefaultModelId();
+        const options: SelectItem[] = session
+          .getAvailableModels()
+          .map((model) => ({
+            value: model.model,
+            label:
+              model.model === session.getDefaultModelId()
+                ? `Default (${model.displayName})`
+                : model.displayName,
+            description: model.model,
+          }));
+        return new PickerSubmenu(
+          theme,
+          "Model",
+          "Models reported live by Codex app-server.",
+          options,
+          current ?? "",
+          (value) => {
+            bindings.setModel(value);
+            const next = bindings.current();
+            efforts = effortOptions(session, next.modelId);
+            const nextEffort = next.effort ?? DEFAULT_VALUE;
+            effortItem.values = efforts.values;
+            effortItem.description = efforts.describe(nextEffort);
+            list.updateValue("effort", nextEffort);
+            done(modelValueLabel(session, next.modelId));
+          },
+          () => done(),
+        );
+      },
+    },
+    effortItem,
+    permissionItem,
+    {
+      id: "context",
+      label: "Share Pi conversation",
+      description:
+        "Prepend the recent Pi conversation (bounded, redacted) to /codex tasks. The codex tool can override this per call.",
+      currentValue: state.shareContext ? "on" : "off",
+      values: ["off", "on"],
+    },
+  ];
+
+  const list = new SettingsList(
+    items,
+    items.length + 2,
+    settingsListTheme(theme),
+    (id, value) => {
+      if (id === "effort") {
+        bindings.setEffort(value === DEFAULT_VALUE ? undefined : value);
+        effortItem.description = efforts.describe(value);
+      } else if (id === "permissions") {
+        const readOnly = value === PERMISSION_LABELS.readOnly;
+        bindings.setReadOnly(readOnly);
+        permissionItem.description = readOnly
+          ? PERMISSION_DESCRIPTIONS.readOnly
+          : PERMISSION_DESCRIPTIONS.ask;
+      } else if (id === "context") {
+        bindings.setShareContext(value === "on");
+      }
+    },
+    onClose,
+  );
+
+  const container = new Container();
+  container.addChild(
+    new Text(theme.bold(theme.fg("accent", "Codex settings")), 0, 0),
+  );
+  container.addChild(
+    new Text(
+      theme.fg(
+        "dim",
+        "Sticky for this Pi session · defaults for the codex tool",
+      ),
+      0,
+      0,
+    ),
+  );
+  container.addChild(new Spacer(1));
+  container.addChild(list);
+
+  return {
+    capturesViewportInput: list.capturesViewportInput,
+    render: (width) => container.render(width),
+    invalidate: () => container.invalidate(),
+    handleInput: (data) => {
+      list.handleInput(data);
+      tui.requestRender();
+    },
+  };
+}
+
 export class CodexSessionManager {
   private readonly options: CodexAppServerSessionOptions;
   private session: CodexAppServerSession | undefined;
@@ -679,6 +1124,17 @@ async function handleApprovalPrompt(
   return match ? match.decision : "decline";
 }
 
+function formatContextLine(
+  details: Pick<CodexDelegationDetails, "contextMessages" | "contextOmitted">,
+): string | undefined {
+  if (!details.contextMessages) return undefined;
+  const plural = details.contextMessages === 1 ? "" : "s";
+  const omitted = details.contextOmitted
+    ? ` (${details.contextOmitted} older omitted)`
+    : "";
+  return `Shared Pi context: ${details.contextMessages} message${plural}${omitted}`;
+}
+
 function appendExpandedDetails(
   container: { addChild: (child: Component) => void },
   details: CodexDelegationDetails,
@@ -704,6 +1160,12 @@ function appendExpandedDetails(
     for (const activity of details.activities) {
       container.addChild(new Text(theme.fg("muted", activity), 0, 0));
     }
+  }
+
+  const contextLine = formatContextLine(details);
+  if (contextLine) {
+    container.addChild(new Spacer(1));
+    container.addChild(new Text(theme.fg("dim", contextLine), 0, 0));
   }
 
   if (details.diff?.diff) {
@@ -757,6 +1219,9 @@ function renderMessageCard(
   if (diffBadge) {
     headerParts.push(theme.fg("muted", diffBadge));
   }
+  if (details.contextMessages) {
+    headerParts.push(theme.fg("muted", "+ctx"));
+  }
   const tokenBadge = formatTokenCount(details.tokenUsage);
   if (tokenBadge) {
     headerParts.push(theme.fg("dim", tokenBadge));
@@ -781,7 +1246,8 @@ function renderMessageCard(
   const hasExpandableDetails =
     details.activities.length > 0 ||
     (details.plan?.length ?? 0) > 0 ||
-    Boolean(details.diff?.diff);
+    Boolean(details.diff?.diff) ||
+    Boolean(details.contextMessages);
 
   if (hasExpandableDetails) {
     if (expanded) {
@@ -839,6 +1305,32 @@ function getToolTimerText(
   return `${isPartial ? "Elapsed" : "Took"} ${formatDuration(end - state.startedAt)}`;
 }
 
+function toDetails(
+  taskLabel: string,
+  result: DelegationResult,
+  responseText: string,
+  readOnly: boolean,
+  preamble?: PiContextPreamble,
+): CodexDelegationDetails {
+  return {
+    delegated: true,
+    task: taskLabel,
+    model: result.model,
+    effort: result.effort,
+    status: result.status,
+    activities: result.activities,
+    plan: result.plan,
+    diff: result.diff,
+    tokenUsage: result.tokenUsage,
+    steeredNotes: result.steeredNotes,
+    contextMessages: preamble?.messageCount,
+    contextOmitted: preamble?.omittedCount || undefined,
+    responseText,
+    durationMs: result.durationMs,
+    readOnly,
+  };
+}
+
 export function createCodexExtension(
   sessionOptions: CodexAppServerSessionOptions = {},
 ) {
@@ -847,11 +1339,49 @@ export function createCodexExtension(
     let readOnlyMode = false;
     let preferredModelId: string | undefined;
     let preferredEffort: string | undefined;
+    let shareContext = false;
+    /** Most recent connected session, kept for model labels after resets. */
+    let lastKnownSession: CodexAppServerSession | undefined;
+    /** Newest Pi message timestamp already shared with each warm session. */
+    const sharedThrough = new WeakMap<CodexAppServerSession, number>();
 
     const resetStickyPreferences = () => {
       readOnlyMode = false;
       preferredModelId = undefined;
       preferredEffort = undefined;
+      shareContext = false;
+    };
+
+    /**
+     * Build the Pi-context preamble for a turn. A warm session only receives
+     * messages newer than what it already saw; a cold one gets the full
+     * bounded window.
+     */
+    const preparePiContext = (
+      session: CodexAppServerSession,
+      ctx: Partial<Pick<ExtensionContext, "sessionManager">>,
+      enabled: boolean,
+    ): PiContextPreamble | undefined => {
+      if (!enabled) return undefined;
+      if (!session.isActive()) sharedThrough.delete(session);
+      let messages: unknown[] = [];
+      try {
+        messages = ctx.sessionManager?.buildSessionProjection().messages ?? [];
+      } catch {
+        return undefined;
+      }
+      return buildPiContextPreamble(messages, {
+        sinceTimestamp: sharedThrough.get(session),
+      });
+    };
+
+    const markPiContextShared = (
+      session: CodexAppServerSession,
+      preamble: PiContextPreamble | undefined,
+    ): void => {
+      if (preamble?.latestTimestamp !== undefined) {
+        sharedThrough.set(session, preamble.latestTimestamp);
+      }
     };
 
     const resolveEffectiveEffort = (
@@ -944,6 +1474,9 @@ export function createCodexExtension(
         }
         if (args.newSession) {
           parts.push(theme.fg("muted", "[new session]"));
+        }
+        if (args.context && !args.review) {
+          parts.push(theme.fg("muted", "[+context]"));
         }
         const previewSource =
           args.task ??
@@ -1053,6 +1586,9 @@ export function createCodexExtension(
         const diffBadge = formatDiffBadge(details?.diff);
         if (diffBadge) {
           headerParts.push(theme.fg("muted", diffBadge));
+        }
+        if (details?.contextMessages) {
+          headerParts.push(theme.fg("muted", "+ctx"));
         }
         const tokenBadge = formatTokenCount(details?.tokenUsage);
         if (tokenBadge) {
@@ -1198,6 +1734,10 @@ export function createCodexExtension(
             effectiveModel,
             params.effort,
           );
+          // Reviews stay isolated; tasks may carry the Pi conversation.
+          const preamble = reviewTarget
+            ? undefined
+            : preparePiContext(session, ctx, params.context ?? shareContext);
 
           const result = reviewTarget
             ? await session.runReview({
@@ -1207,7 +1747,7 @@ export function createCodexExtension(
                 signal: effectiveSignal,
                 onActivity: emitPartial,
               })
-            : await session.runTurn(taskLabel, {
+            : await session.runTurn(withPiContext(taskLabel, preamble), {
                 model: effectiveModel,
                 effort: effectiveEffort,
                 readOnly,
@@ -1217,6 +1757,7 @@ export function createCodexExtension(
                 onActivity: emitPartial,
               });
 
+          markPiContextShared(session, preamble);
           const responseText =
             result.text || `(Codex: ${formatTurnStatus(result.status)}.)`;
           const llmText =
@@ -1225,21 +1766,13 @@ export function createCodexExtension(
               : responseText;
           return {
             content: [{ type: "text", text: truncateForLlm(llmText) }],
-            details: {
-              delegated: true,
-              task: taskLabel,
-              model: result.model,
-              effort: result.effort,
-              status: result.status,
-              activities: result.activities,
-              plan: result.plan,
-              diff: result.diff,
-              tokenUsage: result.tokenUsage,
-              steeredNotes: result.steeredNotes,
+            details: toDetails(
+              taskLabel,
+              result,
               responseText,
-              durationMs: result.durationMs,
               readOnly,
-            },
+              preamble,
+            ),
           };
         } catch (error) {
           const message =
@@ -1270,6 +1803,7 @@ export function createCodexExtension(
       readOnly: boolean,
       result: DelegationResult,
       ctx: ExtensionCommandContext,
+      preamble?: PiContextPreamble,
     ): void => {
       const responseText = result.text || "No response text was returned.";
       if (ctx.mode === "print") {
@@ -1279,6 +1813,7 @@ export function createCodexExtension(
           formatModelBadge(result.model, result.effort),
           readOnly ? "[read-only]" : undefined,
           formatDiffBadge(result.diff),
+          preamble ? "+ctx" : undefined,
           formatTokenCount(result.tokenUsage),
           formatDuration(result.durationMs),
           result.status !== "completed"
@@ -1299,21 +1834,13 @@ export function createCodexExtension(
           customType: CUSTOM_MESSAGE_TYPE,
           content: buildContextContent(taskLabel, result, readOnly),
           display: true,
-          details: {
-            delegated: true,
-            task: taskLabel,
-            model: result.model,
-            effort: result.effort,
-            status: result.status,
-            activities: result.activities,
-            plan: result.plan,
-            diff: result.diff,
-            tokenUsage: result.tokenUsage,
-            steeredNotes: result.steeredNotes,
+          details: toDetails(
+            taskLabel,
+            result,
             responseText,
-            durationMs: result.durationMs,
             readOnly,
-          },
+            preamble,
+          ),
         },
         { triggerTurn: false },
       );
@@ -1332,6 +1859,8 @@ export function createCodexExtension(
         effectiveModel,
         undefined,
       );
+      const preamble = preparePiContext(session, ctx, shareContext);
+      const prompt = withPiContext(task, preamble);
 
       let result: DelegationResult;
       if (ctx.mode === "tui" && ctx.hasUI) {
@@ -1383,7 +1912,7 @@ export function createCodexExtension(
             handleSteer,
           );
           session
-            .runTurn(task, {
+            .runTurn(prompt, {
               model: effectiveModel,
               effort: effectiveEffort,
               readOnly,
@@ -1417,7 +1946,7 @@ export function createCodexExtension(
         }
         result = outcome.result;
       } else {
-        result = await session.runTurn(task, {
+        result = await session.runTurn(prompt, {
           model: effectiveModel,
           effort: effectiveEffort,
           readOnly,
@@ -1427,7 +1956,8 @@ export function createCodexExtension(
         });
       }
 
-      publishSlashResult(task, readOnly, result, ctx);
+      markPiContextShared(session, preamble);
+      publishSlashResult(task, readOnly, result, ctx, preamble);
     };
 
     const runSlashReview = async (
@@ -1571,162 +2101,123 @@ export function createCodexExtension(
       await runSlashReview({ type: "custom", instructions }, ctx);
     };
 
-    const showModelPicker = async (
+    const connectedSession = async (
       ctx: ExtensionCommandContext,
-    ): Promise<void> => {
+    ): Promise<CodexAppServerSession> => {
       const session = await manager.getOrCreate(ctx.cwd);
       await session.ensureConnected(undefined, ctx.signal);
-      const models = session.getAvailableModels();
-      if (models.length === 0) {
-        ctx.ui.notify(
-          "No selectable models were reported by Codex app-server.",
-          "warning",
-        );
-        return;
-      }
-      const currentId = preferredModelId ?? session.getDefaultModelId();
-      const entries = models.map((model) => {
-        const currentTag = model.model === currentId ? " (current)" : "";
-        const label =
-          model.displayName !== model.model
-            ? `${model.displayName} [${model.model}]${currentTag}`
-            : `${model.model}${currentTag}`;
-        return { label, model };
-      });
-      const selected = await ctx.ui.select(
-        "Select Codex model",
-        entries.map((entry) => entry.label),
-      );
-      if (!selected) return;
-      const match = entries.find((entry) => entry.label === selected);
-      if (!match) return;
-      preferredModelId = match.model.model;
-      const supportedEfforts = match.model.supportedReasoningEfforts;
-      if (
-        preferredEffort &&
-        supportedEfforts.length > 0 &&
-        !supportedEfforts.some((opt) => opt.effort === preferredEffort)
-      ) {
-        preferredEffort = match.model.defaultReasoningEffort;
-      }
-      const badge = formatModelBadge(
-        match.model.displayName,
-        preferredEffort ?? match.model.defaultReasoningEffort,
-      );
-      ctx.ui.notify(
-        `Codex model set to ${badge ?? match.model.model}.`,
-        "info",
+      lastKnownSession = session;
+      return session;
+    };
+
+    const showSettings = async (
+      ctx: ExtensionCommandContext,
+    ): Promise<void> => {
+      const session = await connectedSession(ctx);
+      await ctx.ui.custom<void>((tui, theme, _keybindings, done) =>
+        createSettingsPanel(
+          tui,
+          theme,
+          session,
+          {
+            current: () => ({
+              modelId: preferredModelId,
+              effort: preferredEffort,
+              readOnly: readOnlyMode,
+              shareContext,
+            }),
+            setModel: (modelId) => {
+              preferredModelId = modelId;
+              const supported =
+                session.findModel(modelId)?.supportedReasoningEfforts ?? [];
+              if (
+                preferredEffort &&
+                supported.length > 0 &&
+                !supported.some((opt) => opt.effort === preferredEffort)
+              ) {
+                preferredEffort = undefined;
+              }
+            },
+            setEffort: (effort) => {
+              preferredEffort = effort;
+            },
+            setReadOnly: (readOnly) => {
+              readOnlyMode = readOnly;
+            },
+            setShareContext: (enabled) => {
+              shareContext = enabled;
+            },
+          },
+          () => done(undefined),
+        ),
       );
     };
 
-    const showEffortPicker = async (
-      ctx: ExtensionCommandContext,
-    ): Promise<void> => {
-      const session = await manager.getOrCreate(ctx.cwd);
-      await session.ensureConnected(undefined, ctx.signal);
-      const activeModelId = preferredModelId ?? session.getDefaultModelId();
-      const modelInfo = session.findModel(activeModelId);
-      const efforts = modelInfo?.supportedReasoningEfforts ?? [];
-      if (efforts.length === 0) {
-        ctx.ui.notify(
-          "The active Codex model does not expose selectable reasoning efforts.",
-          "warning",
-        );
-        return;
-      }
-      const currentEffort =
-        preferredEffort ??
-        modelInfo?.defaultReasoningEffort ??
-        session.getDefaultEffort();
-      const entries = efforts.map((opt) => {
-        const currentTag = opt.effort === currentEffort ? " (current)" : "";
-        const desc = opt.description ? ` — ${opt.description}` : "";
-        return {
-          label: `${opt.effort}${currentTag}${desc}`,
-          effort: opt.effort,
-        };
-      });
-      const selected = await ctx.ui.select(
-        `Select Codex reasoning effort (${modelInfo?.displayName ?? activeModelId ?? "default"})`,
-        entries.map((entry) => entry.label),
-      );
-      if (!selected) return;
-      const match = entries.find((entry) => entry.label === selected);
-      if (!match) return;
-      preferredEffort = match.effort;
-      ctx.ui.notify(`Codex reasoning effort set to ${match.effort}.`, "info");
-    };
-
-    const showCommandMenu = async (
-      ctx: ExtensionCommandContext,
-    ): Promise<void> => {
+    const describeStatus = (): string => {
       const active = manager.getActiveSession();
-      const activeModelId = preferredModelId ?? active?.getDefaultModelId();
-      const activeModelName = active
-        ? active.getModelDisplayName(activeModelId)
+      // Model metadata survives a reset, so labels stay friendly.
+      const known = active ?? lastKnownSession;
+      const activeModelId = preferredModelId ?? known?.getDefaultModelId();
+      const activeModelName = known
+        ? known.getModelDisplayName(activeModelId)
         : activeModelId;
       const activeEffort =
         preferredEffort ??
-        (active
-          ? (active.findModel(activeModelId)?.defaultReasoningEffort ??
-            active.getDefaultEffort())
+        (known
+          ? (known.findModel(activeModelId)?.defaultReasoningEffort ??
+            known.getDefaultEffort())
           : undefined);
-      const statusParts = [
+      return [
         "Codex",
         formatModelBadge(activeModelName, activeEffort),
+        readOnlyMode ? PERMISSION_LABELS.readOnly : PERMISSION_LABELS.ask,
+        shareContext ? "+Pi context" : undefined,
         active ? "active session" : "idle",
-        readOnlyMode ? "read-only" : undefined,
-      ].filter(Boolean);
+      ]
+        .filter(Boolean)
+        .join(" · ");
+    };
 
-      const toggleLabel = readOnlyMode
-        ? "Permissions: Read-only (switch to Ask)"
-        : "Permissions: Ask (switch to Read-only)";
-      const options = [
-        "Delegate task...",
-        "Run code review...",
-        "Switch model...",
-        "Switch reasoning effort...",
-        toggleLabel,
-        ...(active ? ["Reset session"] : []),
-      ];
-      const choice = await ctx.ui.select(statusParts.join(" · "), options);
-      if (!choice) return;
+    /**
+     * Bare `/codex`: an action menu. "Settings..." opens a persistent settings
+     * screen and returns here on Esc, so you can configure and then act without
+     * re-running the command.
+     */
+    const showCommandMenu = async (
+      ctx: ExtensionCommandContext,
+    ): Promise<void> => {
+      for (;;) {
+        const options = [
+          ...MENU_ACTIONS,
+          ...(manager.getActiveSession() ? [RESET_ACTION] : []),
+        ];
+        const choice = await ctx.ui.select(describeStatus(), options);
+        if (!choice) return;
 
-      if (choice === "Reset session") {
-        await manager.reset();
-        ctx.ui.notify("Codex session reset.", "info");
-        return;
+        switch (choice) {
+          case "Settings...":
+            await showSettings(ctx);
+            continue;
+          case RESET_ACTION:
+            await manager.reset();
+            ctx.ui.notify("Codex session reset.", "info");
+            continue;
+          case "Run code review...":
+            await showReviewPicker(ctx);
+            return;
+          default: {
+            const drafted = await ctx.ui.editor(
+              readOnlyMode
+                ? "Delegate read-only task to Codex:"
+                : "Delegate task to Codex:",
+            );
+            const task = drafted?.trim();
+            if (!task) continue;
+            await runSlashDelegation(task, readOnlyMode, ctx);
+            return;
+          }
+        }
       }
-      if (choice === "Run code review...") {
-        await showReviewPicker(ctx);
-        return;
-      }
-      if (choice === "Switch model...") {
-        await showModelPicker(ctx);
-        return;
-      }
-      if (choice === "Switch reasoning effort...") {
-        await showEffortPicker(ctx);
-        return;
-      }
-      if (choice === toggleLabel) {
-        readOnlyMode = !readOnlyMode;
-        ctx.ui.notify(
-          readOnlyMode
-            ? "Codex permissions set to Read-only (offline sandbox + auto-decline)."
-            : "Codex permissions set to Ask.",
-          "info",
-        );
-        return;
-      }
-
-      const promptTitle = readOnlyMode
-        ? "Delegate read-only task to Codex:"
-        : "Delegate task to Codex:";
-      const drafted = await ctx.ui.editor(promptTitle);
-      const task = drafted?.trim();
-      if (!task) return;
-      await runSlashDelegation(task, readOnlyMode, ctx);
     };
 
     pi.registerCommand("codex", {
