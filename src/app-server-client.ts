@@ -256,16 +256,18 @@ export function parseUnifiedDiffSummary(
 }
 
 /** Describe a Codex webSearch item from its query or structured action. */
-export function describeWebSearch(item: Record<string, unknown>): string {
+export function describeWebSearch(
+  item: Record<string, unknown>,
+): string | undefined {
   const query = typeof item.query === "string" ? item.query.trim() : "";
   if (query) return sanitizeExcerpt(query, 80);
   const action = item.action as
     | {
         type?: string;
-        query?: string;
-        queries?: string[];
-        url?: string;
-        pattern?: string;
+        query?: string | null;
+        queries?: string[] | null;
+        url?: string | null;
+        pattern?: string | null;
       }
     | null
     | undefined;
@@ -277,17 +279,23 @@ export function describeWebSearch(item: Record<string, unknown>): string {
       const text = action.query?.trim() || joined;
       if (text) return sanitizeExcerpt(text, 80);
     }
-    if (action.type === "open_page" && action.url) {
+    if (
+      (action.type === "openPage" || action.type === "open_page") &&
+      action.url?.trim()
+    ) {
       return `open ${sanitizeExcerpt(action.url, 72)}`;
     }
-    if (action.type === "find_in_page" && (action.pattern || action.url)) {
+    if (
+      (action.type === "findInPage" || action.type === "find_in_page") &&
+      (action.pattern?.trim() || action.url?.trim())
+    ) {
       return sanitizeExcerpt(
         `find "${action.pattern ?? ""}"${action.url ? ` in ${action.url}` : ""}`,
         80,
       );
     }
   }
-  return "the web";
+  return undefined;
 }
 
 function shortenPath(filePath: string, cwd: string): string {
@@ -564,6 +572,7 @@ export class CodexAppServerSession {
   private lastAgentMessageText = "";
   private activePreviewText = "";
   private readonly fileChangeItems = new Map<string, FileUpdateChange[]>();
+  private readonly webSearchLabels = new Map<string, string>();
   private readonly reasoningStartTimes = new Map<string, number>();
   private readonly reasoningSummaries = new Map<string, string>();
   private readonly finalizedItems = new Set<string>();
@@ -923,6 +932,7 @@ export class CodexAppServerSession {
     this.lastAgentMessageText = "";
     this.activePreviewText = "";
     this.fileChangeItems.clear();
+    this.webSearchLabels.clear();
     this.reasoningStartTimes.clear();
     this.reasoningSummaries.clear();
     this.finalizedItems.clear();
@@ -1571,7 +1581,11 @@ export class CodexAppServerSession {
       }
 
       if (item.type === "webSearch") {
-        this.emit("tool", `Searching: ${describeWebSearch(item)}`);
+        const label = describeWebSearch(item);
+        if (itemId && label) {
+          this.webSearchLabels.set(itemId, label);
+        }
+        this.emit("tool", label ? `Searching: ${label}` : "Searching web");
         return;
       }
 
@@ -1650,7 +1664,7 @@ export class CodexAppServerSession {
           this.lastAgentMessageText = text;
           this.activePreviewText = text;
           if (phase === "commentary") {
-            this.activities.push(`💬 ${sanitizeExcerpt(text, 100)}`);
+            this.activities.push(`\uf075 ${sanitizeExcerpt(text, 100)}`);
             this.emit("message", "Working");
           } else if (phase === "final_answer") {
             this.finalAnswerTexts.push(text);
@@ -1710,9 +1724,13 @@ export class CodexAppServerSession {
       }
 
       if (item.type === "webSearch") {
-        const label = describeWebSearch(item);
-        this.activities.push(`● Searched (${label})`);
-        this.emit("tool", `Searched: ${label}`);
+        const label =
+          describeWebSearch(item) ??
+          (itemId ? this.webSearchLabels.get(itemId) : undefined);
+        this.activities.push(
+          label ? `● Searched (${label})` : "● Searched web",
+        );
+        this.emit("tool", label ? `Searched: ${label}` : "Searched web");
         return;
       }
 

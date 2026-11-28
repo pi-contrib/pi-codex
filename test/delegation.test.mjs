@@ -369,11 +369,22 @@ test("describeWebSearch falls back to structured action when query is empty", ()
   assert.equal(
     describeWebSearch({
       query: "",
-      action: { type: "open_page", url: "https://example.com" },
+      action: { type: "openPage", url: "https://example.com" },
     }),
     "open https://example.com",
   );
-  assert.equal(describeWebSearch({ query: "", action: null }), "the web");
+  assert.equal(
+    describeWebSearch({
+      query: "",
+      action: {
+        type: "findInPage",
+        pattern: "time",
+        url: "https://example.com",
+      },
+    }),
+    'find "time" in https://example.com',
+  );
+  assert.equal(describeWebSearch({ query: "", action: null }), undefined);
 });
 
 test("parseUnifiedDiffSummary, token/diff formatters, and buildContextContent handle diff and steering metadata", () => {

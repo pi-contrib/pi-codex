@@ -193,7 +193,7 @@ test("message renderer displays single card with model, effort, collapsed step c
       activities: [
         "○ Thought for 0.8s — Checking auth tokens",
         "● Completed ($ cat src/auth.ts)",
-        "💬 Found one edge case",
+        "\uf075 Found one edge case",
       ],
       responseText: "All checks passed.",
     },
