@@ -5,7 +5,11 @@ import {
   CodexAppServerError,
   CodexAppServerSession,
 } from "../src/app-server-client.ts";
-import { CUSTOM_MESSAGE_TYPE, createCodexExtension } from "../src/index.ts";
+import {
+  CUSTOM_MESSAGE_TYPE,
+  createCodexExtension,
+  toPanelQuestion,
+} from "../src/index.ts";
 
 const mockServerPath = fileURLToPath(
   new URL("./mock-app-server.mjs", import.meta.url),
@@ -549,4 +553,124 @@ test("message renderer shows the +ctx badge and a shared-context footer when Pi 
     render(true),
     /Shared Pi context: 4 messages \(2 older omitted\)/,
   );
+});
+
+const questions = [
+  {
+    id: "db",
+    header: "Database",
+    question: "Which database?",
+    isOther: true,
+    isSecret: false,
+    options: [
+      { label: "SQLite (Recommended)", description: "Local file" },
+      { label: "Postgres", description: "Server" },
+    ],
+  },
+  {
+    id: "name",
+    header: "Name",
+    question: "Project name?",
+    isOther: false,
+    isSecret: false,
+    options: [],
+  },
+];
+
+test("toPanelQuestion maps Codex questions onto the shared panel shape", () => {
+  assert.deepEqual(toPanelQuestion(questions[0]), {
+    id: "db",
+    question: "Which database?",
+    header: "Database",
+    options: [
+      { label: "SQLite", recommended: true, description: "Local file" },
+      { label: "Postgres", recommended: false, description: "Server" },
+    ],
+    allowCustom: true,
+    warning: undefined,
+  });
+  const strict = toPanelQuestion({
+    ...questions[0],
+    isOther: false,
+    isSecret: true,
+  });
+  assert.equal(strict.allowCustom, false);
+  assert.match(strict.warning, /input will be visible/);
+});
+
+test("codex tool answers request_user_input from the shared TUI question panel", async () => {
+  const { tool, ctx, events, lifecycle } = setup("tui");
+  try {
+    const running = tool.execute(
+      "call-q-tui",
+      { task: "[need-question] pick" },
+      undefined,
+      undefined,
+      ctx,
+    );
+    const panelFor = async (pattern) => {
+      for (let i = 0; i < 100; i++) {
+        const found = [...events]
+          .reverse()
+          .find(
+            ([type, component]) =>
+              type === "custom:component" &&
+              pattern.test(component.render(100).join("\n")),
+          );
+        if (found) return found[1];
+        await new Promise((resolve) => setTimeout(resolve, 20));
+      }
+      throw new Error(`panel matching ${pattern} never opened`);
+    };
+    const panel = await panelFor(/Which database\?/);
+    assert.match(panel.render(100).join("\n"), /Codex asks/);
+    panel.handleInput("\r"); // recommended SQLite
+    // Q2 has no options, so it opens straight into the editor.
+    for (const ch of "demo") panel.handleInput(ch);
+    panel.handleInput("\r");
+    const result = await running;
+    assert.match(result.content[0].text, /db=SQLite name=demo/);
+  } finally {
+    await lifecycle.get("session_shutdown")?.(
+      { type: "session_shutdown", reason: "quit" },
+      ctx,
+    );
+  }
+});
+
+test("codex tool answers request_user_input via fallback dialogs in RPC mode, even in read-only mode", async () => {
+  const { tool, ctx, lifecycle } = setup("rpc");
+  try {
+    const asked = [];
+    ctx.ui.select = async (title, options) => {
+      asked.push([title, options]);
+      // Q2 has no options: pick "Other" to type the name.
+      return (
+        options.find((option) => option.startsWith("Postgres")) ?? options[0]
+      );
+    };
+    ctx.ui.input = async () => "demo";
+    ctx.ui.editor = async () => "demo";
+    const result = await tool.execute(
+      "call-q",
+      { task: "[need-question] pick", readOnly: true },
+      undefined,
+      undefined,
+      ctx,
+    );
+    assert.match(result.content[0].text, /db=Postgres name=demo/);
+    assert.equal(asked.length, 2);
+    assert.deepEqual(asked[0][1], [
+      "SQLite (recommended) — Local file",
+      "Postgres — Server",
+      "Other (type custom answer)...",
+      "Skip (let Codex decide)",
+      "Finish questions",
+    ]);
+  } finally {
+    await lifecycle.get("session_shutdown")?.(
+      { type: "session_shutdown", reason: "quit" },
+      ctx,
+    );
+  }
 });

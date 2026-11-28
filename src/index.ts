@@ -33,6 +33,11 @@ import {
   type TUI,
   truncateToWidth,
 } from "@earendil-works/pi-tui";
+import {
+  askQuestions,
+  type Question,
+  splitRecommended,
+} from "@pi-contrib/pi-tui";
 import { type Static, Type } from "typebox";
 import {
   type ApprovalDecision,
@@ -40,6 +45,7 @@ import {
   CodexAppServerError,
   CodexAppServerSession,
   type CodexAppServerSessionOptions,
+  type CodexQuestion,
   type DelegationActivity,
   type DelegationResult,
   formatApprovalDetails,
@@ -621,13 +627,15 @@ class CodexLivePanel implements Component {
     const innerWidth = Math.max(10, width - 2);
     const elapsed = formatDuration(Date.now() - this.startedAt);
     const isPermission = this.activity.phase === "permission";
+    const isQuestion = this.activity.phase === "question";
     const isCancelling = this.activity.phase === "cancelling";
-    const glyph = isPermission
-      ? this.theme.fg("warning", "⚠")
-      : this.theme.fg(
-          isCancelling ? "dim" : "accent",
-          CodexLivePanel.SPINNER[this.frame % CodexLivePanel.SPINNER.length],
-        );
+    const glyph =
+      isPermission || isQuestion
+        ? this.theme.fg("warning", "⚠")
+        : this.theme.fg(
+            isCancelling ? "dim" : "accent",
+            CodexLivePanel.SPINNER[this.frame % CodexLivePanel.SPINNER.length],
+          );
 
     const headerParts = [
       `${glyph} ${this.theme.bold(this.theme.fg("accent", "Codex"))}`,
@@ -641,9 +649,11 @@ class CodexLivePanel implements Component {
     }
     const phaseLabel = isPermission
       ? this.theme.fg("warning", `Waiting for approval: ${this.activity.text}`)
-      : isCancelling
-        ? this.theme.fg("dim", "Cancelling...")
-        : this.theme.fg("muted", this.activity.text);
+      : isQuestion
+        ? this.theme.fg("warning", this.activity.text)
+        : isCancelling
+          ? this.theme.fg("dim", "Cancelling...")
+          : this.theme.fg("muted", this.activity.text);
     headerParts.push(phaseLabel);
     headerParts.push(this.theme.fg("dim", elapsed));
 
@@ -1135,6 +1145,56 @@ function formatContextLine(
   return `Shared Pi context: ${details.contextMessages} message${plural}${omitted}`;
 }
 
+const CODEX_SKIP_ANSWER = "No preference, use your recommendation.";
+const CODEX_FINISH_ANSWER =
+  "Not answered: the user finished the questions early; use your recommendation.";
+const CODEX_SECRET_WARNING =
+  "Codex marked this as secret, but your input will be visible on screen.";
+
+/** Map a Codex `request_user_input` question to the shared panel's shape. */
+export function toPanelQuestion(item: CodexQuestion): Question {
+  return {
+    id: item.id,
+    question: item.question,
+    header: item.header || undefined,
+    options: item.options.map((option) => ({
+      ...splitRecommended(option.label),
+      description: option.description || undefined,
+    })),
+    // Codex sets isOther when free-form answers are welcome; the panel always
+    // allows typing when a question has no options.
+    allowCustom: item.isOther,
+    warning: item.isSecret ? CODEX_SECRET_WARNING : undefined,
+  };
+}
+
+/**
+ * Ask Codex's `request_user_input` questions through the shared pi-contrib
+ * question panel (plain dialogs in UIs without custom components). Returns
+ * answers keyed by question id; `{}` when there is no UI (the client then
+ * tells Codex nobody is available) and undefined when the user dismisses the
+ * questions. Questions are not permissions, so this also runs in read-only
+ * mode.
+ */
+export async function collectQuestionAnswers(
+  questions: CodexQuestion[],
+  ctx: DelegationContext,
+  signal: AbortSignal | undefined,
+): Promise<Record<string, string> | undefined> {
+  if (signal?.aborted) return undefined;
+  if (!ctx.hasUI || questions.length === 0) return {};
+  const answers = await askQuestions(ctx, questions.map(toPanelQuestion), {
+    agentName: "Codex",
+    signal,
+    // The shared panel is agent-agnostic; Codex's wording lives here.
+    skipAnswer: CODEX_SKIP_ANSWER,
+    finishLabel: "Finish questions",
+    finishAnswer: CODEX_FINISH_ANSWER,
+  });
+  if (!answers || signal?.aborted) return undefined;
+  return Object.fromEntries(answers.map(({ id, answer }) => [id, answer]));
+}
+
 function appendExpandedDetails(
   container: { addChild: (child: Component) => void },
   details: CodexDelegationDetails,
@@ -1507,13 +1567,14 @@ export function createCodexExtension(
 
         if (isPartial) {
           const partial = result.details as CodexToolPartialDetails | undefined;
-          const color =
-            partial?.phase === "permission"
-              ? "warning"
-              : partial?.phase === "cancelling"
-                ? "dim"
-                : "accent";
-          const glyph = partial?.phase === "permission" ? "⚠" : "▸";
+          const waiting =
+            partial?.phase === "permission" || partial?.phase === "question";
+          const color = waiting
+            ? "warning"
+            : partial?.phase === "cancelling"
+              ? "dim"
+              : "accent";
+          const glyph = waiting ? "⚠" : "▸";
           const statusParts = [
             theme.fg(color, `${glyph} ${partial?.statusText ?? "Working..."}`),
           ];
@@ -1754,6 +1815,8 @@ export function createCodexExtension(
                 signal: effectiveSignal,
                 onApproval: (request) =>
                   handleApprovalPrompt(request, ctx, effectiveSignal, readOnly),
+                onQuestion: (questions) =>
+                  collectQuestionAnswers(questions, ctx, effectiveSignal),
                 onActivity: emitPartial,
               });
 
@@ -1924,6 +1987,8 @@ export function createCodexExtension(
                   abortController.signal,
                   readOnly,
                 ),
+              onQuestion: (questions) =>
+                collectQuestionAnswers(questions, ctx, abortController.signal),
               onActivity: (activity) => panel.update(activity),
             })
             .then((res) => {
@@ -1953,6 +2018,8 @@ export function createCodexExtension(
           signal: ctx.signal,
           onApproval: (request) =>
             handleApprovalPrompt(request, ctx, ctx.signal, readOnly),
+          onQuestion: (questions) =>
+            collectQuestionAnswers(questions, ctx, ctx.signal),
         });
       }
 
