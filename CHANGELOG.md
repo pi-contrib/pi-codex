@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.3.0](https://github.com/pi-contrib/pi-codex/compare/v0.2.0...v0.3.0) (2026-11-28)
+
+
+### Features
+
+* share Pi conversation context and add /codex settings screen ([44f523c](https://github.com/pi-contrib/pi-codex/commit/44f523c0a1da150d069800d872ae5a8549174a4e))
+
 ## [0.2.0](https://github.com/pi-contrib/pi-codex/compare/v0.1.0...v0.2.0) (2026-11-28)
 
 
