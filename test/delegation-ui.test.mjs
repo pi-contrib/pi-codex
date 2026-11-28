@@ -46,6 +46,8 @@ function setup(mode = "tui", options = mockSessionOptions) {
   let command;
   let messageRenderer;
   const lifecycle = new Map();
+  const selectQueue = [];
+  const settingsScripts = [];
 
   createCodexExtension(options)({
     on(event, handler) {
@@ -78,6 +80,10 @@ function setup(mode = "tui", options = mockSessionOptions) {
       },
       async select(title, choices, opts) {
         events.push(["select", title, choices, opts]);
+        if (selectQueue.length > 0) {
+          const matcher = selectQueue.shift();
+          return matcher ? choices.find(matcher) : undefined;
+        }
         return choices[0];
       },
       async input(title, placeholder, opts) {
@@ -102,12 +108,29 @@ function setup(mode = "tui", options = mockSessionOptions) {
           };
           component = factory(fakeTui, theme, keybindings, done);
           events.push(["custom:component", component]);
+          if (component.render(100).join("\n").includes("Codex settings")) {
+            const script = settingsScripts.shift() ?? ["\x1b"];
+            setTimeout(() => {
+              if (typeof script === "function") script(component);
+              else for (const key of script) component.handleInput(key);
+            }, 0);
+          }
         });
       },
     },
   };
 
-  return { ctx, events, theme, tool, command, messageRenderer, lifecycle };
+  return {
+    ctx,
+    events,
+    theme,
+    tool,
+    command,
+    messageRenderer,
+    lifecycle,
+    selectQueue,
+    settingsScripts,
+  };
 }
 
 test("/codex in TUI runs inside ctx.ui.custom live panel and sends one CustomMessage", async () => {
@@ -345,18 +368,66 @@ test("codex tool renders call header with effort, partial progress, and collapse
   assert.match(expanded, /Item line 30/);
 });
 
-test("bare /codex in TUI opens the interactive menu with effort switcher and RPC mode skips ctx.ui.custom", async () => {
+test("bare /codex opens an action menu; Settings is a persistent SettingsList screen; RPC mode skips ctx.ui.custom", async () => {
+  const DOWN = "\x1b[B";
+  const ENTER = "\r";
+  const ESC = "\x1b";
   const tuiSetup = setup("tui");
   try {
     await tuiSetup.command.handler("", tuiSetup.ctx);
-    const selectEvent = tuiSetup.events.find(([type]) => type === "select");
-    assert.ok(selectEvent);
-    assert.ok(selectEvent[2].includes("Delegate task..."));
-    assert.ok(selectEvent[2].includes("Run code review..."));
-    assert.ok(selectEvent[2].includes("Switch model..."));
-    assert.ok(selectEvent[2].includes("Switch reasoning effort..."));
+    const menu = tuiSetup.events.find(([type]) => type === "select");
+    assert.deepEqual(menu[2], [
+      "Delegate task...",
+      "Run code review...",
+      "Settings...",
+    ]);
+    assert.match(menu[1], /^Codex · Ask · idle$/);
     assert.ok(tuiSetup.events.some(([type]) => type === "editor"));
     assert.ok(tuiSetup.events.some(([type]) => type === "message"));
+
+    // One settings visit: pick GPT-5.4 Mini, cycle effort, toggle context.
+    const screens = [];
+    tuiSetup.selectQueue.push((o) => o === "Settings...", null);
+    tuiSetup.settingsScripts.push((panel) => {
+      screens.push(panel.render(100).join("\n"));
+      panel.handleInput(ENTER); // Model picker
+      screens.push(panel.render(100).join("\n"));
+      panel.handleInput(DOWN);
+      panel.handleInput(ENTER); // → GPT-5.4 Mini, back to the list
+      panel.handleInput(DOWN); // Reasoning effort
+      panel.handleInput(ENTER); // default → low
+      panel.handleInput(DOWN); // Permissions
+      panel.handleInput(DOWN); // Share Pi conversation
+      panel.handleInput(ENTER); // off → on
+      screens.push(panel.render(100).join("\n"));
+      panel.handleInput(ESC); // close settings
+    });
+    await tuiSetup.command.handler("", tuiSetup.ctx);
+
+    const [initial, modelPicker, afterChanges] = screens;
+    assert.match(initial, /Codex settings/);
+    assert.match(initial, /Model\s+Default \(GPT-5\.4\)/);
+    assert.match(initial, /Reasoning effort\s+default/);
+    assert.match(initial, /Permissions\s+Ask/);
+    assert.match(initial, /Share Pi conversation\s+off/);
+    assert.match(modelPicker, /Models reported live by Codex app-server/);
+    assert.match(modelPicker, /GPT-5\.4 Mini/);
+    assert.match(afterChanges, /Model\s+GPT-5\.4 Mini/);
+    assert.match(afterChanges, /Reasoning effort\s+low/);
+    assert.match(afterChanges, /Share Pi conversation\s+on/);
+
+    // Esc from settings returned to the action menu, whose title reflects it.
+    const menus = tuiSetup.events.filter(([type]) => type === "select");
+    assert.match(
+      menus.at(-1)[1],
+      /^Codex · GPT-5\.4 Mini \(low\) · Ask · \+Pi context · active session$/,
+    );
+    assert.deepEqual(menus.at(-1)[2], [
+      "Delegate task...",
+      "Run code review...",
+      "Settings...",
+      "Reset session",
+    ]);
   } finally {
     await tuiSetup.lifecycle.get("session_shutdown")?.(
       { type: "session_shutdown", reason: "quit" },
@@ -444,4 +515,38 @@ test("codex tool runs native review target and CodexLivePanel supports Enter ste
       ctx,
     );
   }
+});
+
+test("message renderer shows the +ctx badge and a shared-context footer when Pi context was sent", () => {
+  const { messageRenderer } = setup("tui");
+  const message = {
+    customType: CUSTOM_MESSAGE_TYPE,
+    content: "context text",
+    display: true,
+    details: {
+      delegated: true,
+      task: "Fix cache key",
+      status: "completed",
+      contextMessages: 4,
+      contextOmitted: 2,
+      activities: [],
+      responseText: "Done.",
+    },
+  };
+  const render = (expanded) =>
+    messageRenderer
+      .renderer(
+        message,
+        { expanded, outputPad: 1, keyHint: () => "ctrl+o to view steps" },
+        createTheme(),
+      )
+      .render(120)
+      .join("\n");
+
+  assert.match(render(false), /Codex · \+ctx/);
+  assert.doesNotMatch(render(false), /Shared Pi context/);
+  assert.match(
+    render(true),
+    /Shared Pi context: 4 messages \(2 older omitted\)/,
+  );
 });

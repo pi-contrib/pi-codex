@@ -12,14 +12,18 @@ export const MAX_OUTPUT_CHARS = 200_000;
 const MAX_DIFF_CHARS = 100_000;
 const STREAM_PREVIEW_CHARS = 1_200;
 
-/** Redact obvious credential shapes before showing any upstream text. */
-export function sanitizeExcerpt(message: string, maxLength = 120): string {
-  const redacted = message
+/** Redact obvious credential shapes while preserving line structure. */
+export function redactSecrets(text: string): string {
+  return text
     .replace(/sk-[A-Za-z0-9_-]{10,}/g, "sk-<redacted>")
     .replace(/ya29\.[A-Za-z0-9._-]+/g, "ya29.<redacted>")
     .replace(/Bearer\s+[A-Za-z0-9._-]+/gi, "Bearer <redacted>")
     .replace(/oauth[^\s]*token[^\s]*/gi, "<redacted>");
-  const oneLine = redacted.replace(/\s+/g, " ").trim();
+}
+
+/** Redact obvious credential shapes before showing any upstream text. */
+export function sanitizeExcerpt(message: string, maxLength = 120): string {
+  const oneLine = redactSecrets(message).replace(/\s+/g, " ").trim();
   return oneLine.length > maxLength
     ? `${oneLine.slice(0, Math.max(0, maxLength - 3))}...`
     : oneLine;
