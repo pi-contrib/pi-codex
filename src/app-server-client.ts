@@ -127,12 +127,84 @@ export type ApprovalHandler = (
   request: ApprovalRequest,
 ) => Promise<ApprovalDecision>;
 
+export type CodexQuestion = {
+  id: string;
+  header: string;
+  question: string;
+  options: Array<{ label: string; description: string }>;
+  isOther: boolean;
+  isSecret: boolean;
+};
+
+/** Sent for every question when nobody can answer (no UI, no handler). */
+export const NO_USER_ANSWER =
+  "No user is available to answer; proceed with your best judgement.";
+
+/** Sent for every question when the user dismisses the questions. */
+export const DISMISSED_ANSWER =
+  "The user dismissed the question without answering; proceed with your best judgement.";
+
+/**
+ * Developer instruction that steers Codex to ask through `request_user_input`
+ * (so Pi can show its question panel) instead of writing questions as text.
+ */
+export const QUESTION_DEVELOPER_INSTRUCTIONS =
+  "When you need information, preferences, or decisions from the user, ask with the request_user_input tool instead of writing the questions in your reply. Offer 2-3 options per question when sensible.";
+
+/** Answers keyed by question id, or undefined when the user dismissed the questions. */
+export type QuestionHandler = (
+  questions: CodexQuestion[],
+) => Promise<Record<string, string> | undefined>;
+
+/** Parse the `questions` payload of an `item/tool/requestUserInput` request. */
+export function parseUserInputQuestions(payload: unknown): CodexQuestion[] {
+  if (!Array.isArray(payload)) return [];
+  const questions: CodexQuestion[] = [];
+  for (const entry of payload) {
+    if (!entry || typeof entry !== "object") continue;
+    const record = entry as Record<string, unknown>;
+    if (typeof record.id !== "string") continue;
+    if (typeof record.question !== "string" || !record.question.trim()) {
+      continue;
+    }
+    const options = Array.isArray(record.options)
+      ? record.options.flatMap((option) => {
+          if (!option || typeof option !== "object") return [];
+          const { label, description } = option as Record<string, unknown>;
+          if (typeof label !== "string" || !label.trim()) return [];
+          return [
+            {
+              label: sanitizeExcerpt(label, 300),
+              description:
+                typeof description === "string"
+                  ? sanitizeExcerpt(description, 300)
+                  : "",
+            },
+          ];
+        })
+      : [];
+    questions.push({
+      id: record.id,
+      header:
+        typeof record.header === "string"
+          ? sanitizeExcerpt(record.header, 80)
+          : "",
+      question: sanitizeExcerpt(record.question, 500),
+      options,
+      isOther: record.isOther === true,
+      isSecret: record.isSecret === true,
+    });
+  }
+  return questions;
+}
+
 export type DelegationPhase =
   | "starting"
   | "thinking"
   | "message"
   | "tool"
   | "permission"
+  | "question"
   | "cancelling"
   | "finished";
 
@@ -179,6 +251,7 @@ export type RunTurnOptions = {
   readOnly?: boolean;
   signal?: AbortSignal;
   onApproval: ApprovalHandler;
+  onQuestion?: QuestionHandler;
   onActivity?: ActivityHandler;
 };
 
@@ -561,6 +634,7 @@ export class CodexAppServerSession {
   private activeModelLabel: string | undefined;
   private activeEffort: string | undefined;
   private currentApprovalHandler: ApprovalHandler | undefined;
+  private currentQuestionHandler: QuestionHandler | undefined;
   private currentActivityHandler: ActivityHandler | undefined;
   private currentCancelCallback: (() => void) | undefined;
   private lastPhase: DelegationPhase = "starting";
@@ -585,7 +659,16 @@ export class CodexAppServerSession {
   constructor(cwd: string, options: CodexAppServerSessionOptions = {}) {
     this.cwd = cwd;
     this.command = options.command ?? "codex";
-    this.args = options.args ?? ["app-server", "--stdio"];
+    // Codex only exposes `request_user_input` outside Plan mode behind this
+    // under-development feature flag; without it questions never reach Pi.
+    // If Codex drops the flag it only logs "ignored setting" on stderr and
+    // questions silently stop arriving — re-check on Codex upgrades.
+    this.args = options.args ?? [
+      "app-server",
+      "--stdio",
+      "-c",
+      "features.default_mode_request_user_input=true",
+    ];
     this.startupTimeoutMs =
       options.startupTimeoutMs ?? DEFAULT_STARTUP_TIMEOUT_MS;
     this.turnTimeoutMs = options.turnTimeoutMs ?? DEFAULT_TURN_TIMEOUT_MS;
@@ -692,6 +775,7 @@ export class CodexAppServerSession {
           approvalPolicy: "on-request",
           approvalsReviewer: "user",
           sandbox: "workspace-write",
+          developerInstructions: QUESTION_DEVELOPER_INSTRUCTIONS,
         },
         this.startupTimeoutMs,
       );
@@ -766,6 +850,7 @@ export class CodexAppServerSession {
     return this.executeTurnLifecycle({
       signal: options.signal,
       onApproval: options.onApproval,
+      onQuestion: options.onQuestion,
       onActivity: options.onActivity,
       steerable: true,
       start: async () => {
@@ -902,6 +987,7 @@ export class CodexAppServerSession {
   private async executeTurnLifecycle(config: {
     signal?: AbortSignal;
     onApproval: ApprovalHandler;
+    onQuestion?: QuestionHandler;
     onActivity?: ActivityHandler;
     steerable: boolean;
     reviewTarget?: ReviewTarget;
@@ -925,6 +1011,7 @@ export class CodexAppServerSession {
     this.activeTurnThreadId = undefined;
     this.activeTurnSteerable = config.steerable;
     this.currentApprovalHandler = config.onApproval;
+    this.currentQuestionHandler = config.onQuestion;
     this.currentActivityHandler = config.onActivity;
     this.activities = [];
     this.currentPlan = [];
@@ -1054,6 +1141,7 @@ export class CodexAppServerSession {
       this.activeTurnThreadId = undefined;
       this.activeTurnSteerable = false;
       this.currentApprovalHandler = undefined;
+      this.currentQuestionHandler = undefined;
       this.currentActivityHandler = undefined;
       this.currentCancelCallback = undefined;
       this.approvalDepth = 0;
@@ -1370,11 +1458,45 @@ export class CodexAppServerSession {
     }
 
     if (method === "item/tool/requestUserInput") {
-      this.respond(id, { answers: {} });
+      const questions = parseUserInputQuestions(record.questions);
+      const answers = await this.askQuestions(questions);
+      for (const question of questions) {
+        answers[question.id] ??= NO_USER_ANSWER;
+      }
+      this.respond(id, {
+        answers: Object.fromEntries(
+          Object.entries(answers).map(([questionId, answer]) => [
+            questionId,
+            { answers: [answer] },
+          ]),
+        ),
+      });
       return;
     }
 
     this.respondError(id, -32601, `Method not supported: ${method}`);
+  }
+
+  private async askQuestions(
+    questions: CodexQuestion[],
+  ): Promise<Record<string, string>> {
+    if (questions.length === 0 || !this.currentQuestionHandler) return {};
+    const previousPhase = this.lastPhase;
+    const previousText = this.lastStatusText;
+    this.emit("question", "Waiting for your answers");
+    this.pauseTurnTimer();
+    try {
+      const answers = await this.currentQuestionHandler(questions);
+      return (
+        answers ??
+        Object.fromEntries(questions.map(({ id }) => [id, DISMISSED_ANSWER]))
+      );
+    } catch {
+      return {};
+    } finally {
+      this.emit(previousPhase, previousText);
+      this.resumeTurnTimer();
+    }
   }
 
   private async askApproval(
@@ -1669,6 +1791,9 @@ export class CodexAppServerSession {
           this.activePreviewText = text;
           if (phase === "commentary") {
             this.activities.push(`\uf075 ${sanitizeExcerpt(text, 100)}`);
+            // The finished commentary now lives in the step list; keeping it
+            // as the preview too would render the same line twice.
+            this.activePreviewText = "";
             this.emit("message", "Working");
           } else if (phase === "final_answer") {
             this.finalAnswerTexts.push(text);

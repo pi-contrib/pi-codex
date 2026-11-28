@@ -282,6 +282,33 @@ async function runMockTurn(threadId, turnId, params) {
     approvalSummary += ` permScope=${res?.scope ?? "none"} permNet=${Boolean(res?.permissions?.network?.enabled)}`;
   }
 
+  if (text.includes("[need-question]")) {
+    const res = await sendServerRequest("item/tool/requestUserInput", {
+      threadId,
+      turnId,
+      itemId: `q-${turnCount}`,
+      questions: [
+        {
+          id: "db",
+          header: "Database",
+          question: "Which database?",
+          isOther: true,
+          isSecret: false,
+          options: [
+            { label: "SQLite (Recommended)", description: "Local file" },
+            { label: "Postgres", description: "Server" },
+          ],
+        },
+        { id: "name", header: "Name", question: "Project name?" },
+      ],
+      isBlocking: true,
+      autoResolutionMs: null,
+    });
+    const db = res?.answers?.db?.answers?.join("|") ?? "none";
+    const name = res?.answers?.name?.answers?.join("|") ?? "none";
+    approvalSummary += ` db=${db} name=${name}`;
+  }
+
   if (text.includes("[need-non-approval]")) {
     const elicit = await sendServerRequest("mcpServer/elicitation/request", {
       threadId,

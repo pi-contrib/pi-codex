@@ -7,6 +7,7 @@ import {
   describeWebSearch,
   formatApprovalDetails,
   parseUnifiedDiffSummary,
+  parseUserInputQuestions,
 } from "../src/app-server-client.ts";
 import {
   buildContextContent,
@@ -152,6 +153,16 @@ test("CodexAppServerSession paginates models, separates commentary from final_an
       first.activities.some((a) =>
         a.includes("Completed ($ cat package.json)"),
       ),
+    );
+    // A finished commentary moves to the step list and is not also kept as
+    // the streaming preview (which rendered the same line twice).
+    const commentaryDone = liveEvents.find((a) =>
+      a.activities.some((step) => step.includes("Checking package.json")),
+    );
+    assert.ok(commentaryDone);
+    assert.doesNotMatch(
+      commentaryDone.preview ?? "",
+      /Checking package\.json first/,
     );
     assert.ok(
       liveEvents.some(
@@ -768,4 +779,73 @@ test("the /codex Share Pi conversation setting shares context once per warm thre
       ctx,
     );
   }
+});
+
+test("CodexAppServerSession forwards request_user_input questions to onQuestion and returns the answers", async () => {
+  const session = new CodexAppServerSession(process.cwd(), {
+    ...mockSessionOptions,
+    turnTimeoutMs: 200,
+  });
+  try {
+    let seen;
+    const phases = [];
+    const answered = await session.runTurn("[need-question] pick", {
+      onApproval: async () => "decline",
+      onActivity: (activity) => phases.push(activity.phase),
+      onQuestion: async (questions) => {
+        seen = questions;
+        await new Promise((resolve) => setTimeout(resolve, 260));
+        return { db: "Postgres", name: "demo" };
+      },
+    });
+    assert.deepEqual(
+      seen.map((q) => [q.id, q.header, q.options.length, q.isOther]),
+      [
+        ["db", "Database", 2, true],
+        ["name", "Name", 0, false],
+      ],
+    );
+    assert.equal(seen[0].options[0].description, "Local file");
+    assert.match(answered.text, /db=Postgres name=demo/);
+    assert.ok(phases.includes("question"));
+    assert.ok(!phases.includes("permission"));
+
+    // Without a handler Codex is told nobody is available.
+    const unanswered = await session.runTurn("[need-question] pick", {
+      onApproval: async () => "decline",
+    });
+    assert.match(unanswered.text, /db=No user is available/);
+
+    // A partial answer fills the rest; dismissing tells Codex so.
+    const partial = await session.runTurn("[need-question] pick", {
+      onApproval: async () => "decline",
+      onQuestion: async () => ({ db: "Postgres" }),
+    });
+    assert.match(partial.text, /db=Postgres name=No user is available/);
+    const dismissed = await session.runTurn("[need-question] pick", {
+      onApproval: async () => "decline",
+      onQuestion: async () => undefined,
+    });
+    assert.match(dismissed.text, /db=The user dismissed/);
+  } finally {
+    await session.close();
+  }
+});
+
+test("parseUserInputQuestions drops malformed entries", () => {
+  const questions = parseUserInputQuestions([
+    null,
+    { id: "a" },
+    { id: "b", question: "  " },
+    {
+      id: "c",
+      header: "H",
+      question: "Q?",
+      options: [{ label: "(Recommended) Yes", description: "d" }, { nope: 1 }],
+    },
+  ]);
+  assert.equal(questions.length, 1);
+  assert.equal(questions[0].options.length, 1);
+  assert.equal(questions[0].options[0].label, "(Recommended) Yes");
+  assert.deepEqual(parseUserInputQuestions("x"), []);
 });
