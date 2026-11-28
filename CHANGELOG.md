@@ -1,5 +1,19 @@
 # Changelog
 
+## [0.2.0](https://github.com/pi-contrib/pi-codex/compare/v0.1.0...v0.2.0) (2026-11-28)
+
+
+### Features
+
+* add Codex app-server delegation extension ([42474e7](https://github.com/pi-contrib/pi-codex/commit/42474e7cd30cdd16294857b1729c2043ab0519eb))
+* add Codex app-server delegation extension ([7ab2a08](https://github.com/pi-contrib/pi-codex/commit/7ab2a0882923aa548ce46ec6abb0037f5d03cf57))
+
+
+### Bug Fixes
+
+* polish webSearch labels and use Nerd Font comment glyph ([3f2b7ab](https://github.com/pi-contrib/pi-codex/commit/3f2b7ab4dbdee852e62dc76e7581e3138926be4c))
+* **test:** remove docs/spec.md reference from package files and tests ([c0afbc1](https://github.com/pi-contrib/pi-codex/commit/c0afbc1fcbdbcc87df56444fb1ef1bdc4410d947))
+
 ## [0.1.0]
 
 - Add `/codex` slash command and sequential `codex` delegation tool backed by the built-in Codex app-server (`codex app-server --stdio`).
