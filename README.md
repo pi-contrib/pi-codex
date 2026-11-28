@@ -1,6 +1,6 @@
 # Pi Codex
 
-> Delegate tasks from [Pi](https://pi.dev) to OpenAI's [Codex CLI](https://github.com/openai/codex) (`codex`) over `app-server` — live streaming, `Esc` cancel, interactive approvals, and shared conversation context.
+> Delegate tasks and run native code reviews from [Pi](https://pi.dev) to OpenAI's [Codex CLI](https://github.com/openai/codex) (`codex`) over `app-server` — live streaming, interactive approvals, mid-turn steering, and shared conversation context.
 
 [![CI](https://github.com/pi-contrib/pi-codex/actions/workflows/ci.yml/badge.svg)](https://github.com/pi-contrib/pi-codex/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/pi-contrib/pi-codex)](https://github.com/pi-contrib/pi-codex/releases/latest)

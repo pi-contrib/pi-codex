@@ -1,16 +1,21 @@
 {
   "name": "@pi-contrib/pi-codex",
   "version": "0.1.0",
-  "description": "Delegate tasks from Pi to OpenAI's Codex CLI (codex) over app-server — live streaming, interactive approvals, and shared context",
+  "description": "Delegate tasks and run native code reviews from Pi to OpenAI's Codex CLI (codex) over app-server — live streaming, interactive approvals, mid-turn steering, and shared context",
   "license": "MIT",
   "type": "module",
   "repository": "https://github.com/pi-contrib/pi-codex.git",
   "keywords": [
     "pi-package",
+    "pi-extension",
+    "pi",
     "codex",
     "openai",
+    "openai-codex",
     "app-server",
-    "coding-agent"
+    "coding-agent",
+    "code-review",
+    "developer-tools"
   ],
   "engines": {
     "node": ">=22"
