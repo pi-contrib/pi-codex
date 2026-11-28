@@ -52,7 +52,7 @@ test("the extension registers explicit delegation interfaces and lifecycle hooks
   );
 });
 
-test("the package ships the app-server client, documentation, and GitHub Packages publish config", () => {
+test("the package ships the app-server client and GitHub Packages publish config", () => {
   const manifest = JSON.parse(
     readFileSync(new URL("package.json", root), "utf8"),
   );
@@ -77,7 +77,6 @@ test("the package ships the app-server client, documentation, and GitHub Package
     "CHANGELOG.md",
     "LICENSE",
     "README.md",
-    "docs/spec.md",
     "package.json",
     "src/app-server-client.ts",
     "src/index.ts",

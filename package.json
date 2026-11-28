@@ -23,8 +23,7 @@
   "files": [
     "src/index.ts",
     "src/app-server-client.ts",
-    "CHANGELOG.md",
-    "docs/spec.md"
+    "CHANGELOG.md"
   ],
   "pi": {
     "extensions": [

@@ -15,7 +15,7 @@ Pi Codex connects Pi to your signed-in `codex` CLI over the built-in JSON-RPC v2
 - **`codex` tool** — Lets Pi's active model delegate tasks or native code reviews to Codex sequentially when you explicitly ask it to (e.g., *"Ask Codex to review my branch against `main`"*), with optional single-turn `model`, `effort`, `readOnly`, `review`, and `newSession` parameters and `Ctrl+O` expanding the plan, steps, bounded diff preview, and full Markdown output.
 - **Warm ephemeral thread** — Reuses a lazy, session-scoped `codex app-server` thread (`ephemeral: true`, keeping `codex resume` uncluttered) across follow-up turns in the same Pi session, and resets automatically on `/new`, `/fork`, `/resume`, `/reload`, `/tree` branch switches, or exit.
 
-> **Scope note:** Pi Codex is an explicit co-agent delegation extension, not a native `/model` provider. Codex retains its own agent loop, sandbox, and tools over `codex app-server`. See the [UX & Architecture Spec](docs/spec.md).
+> **Scope note:** Pi Codex is an explicit co-agent delegation extension, not a native `/model` provider. Codex retains its own agent loop, sandbox, and tools over `codex app-server`.
 
 ## Requirements
 
