@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.6.0](https://github.com/pi-contrib/pi-codex/compare/v0.5.0...v0.6.0) (2026-12-03)
+
+
+### Features
+
+* add /codex Commands... with /review, one-shot /plan, /compact, and  dispatch ([0d13a3d](https://github.com/pi-contrib/pi-codex/commit/0d13a3d1a0e6d288bb4ff4f42307522d116398a4))
+
 ## [0.5.0](https://github.com/pi-contrib/pi-codex/compare/v0.4.0...v0.5.0) (2026-12-03)
 
 
