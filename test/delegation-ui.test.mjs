@@ -8,7 +8,7 @@ import {
 import {
   CUSTOM_MESSAGE_TYPE,
   createCodexExtension,
-  toPanelQuestion,
+  toAgentQuestion,
 } from "../src/index.ts";
 
 const mockServerPath = fileURLToPath(
@@ -372,10 +372,11 @@ test("codex tool renders call header with effort, partial progress, and collapse
   assert.match(expanded, /Item line 30/);
 });
 
-test("bare /codex opens an action menu; Settings is a persistent SettingsList screen; RPC mode skips ctx.ui.custom", async () => {
+test("bare /codex opens an action menu; Settings uses the pi-tui form panel; RPC mode skips ctx.ui.custom", async () => {
   const DOWN = "\x1b[B";
   const ENTER = "\r";
-  const ESC = "\x1b";
+  const TAB = "\t";
+  const CTRL_S = "\x13";
   const tuiSetup = setup("tui");
   try {
     await tuiSetup.command.handler("", tuiSetup.ctx);
@@ -389,38 +390,32 @@ test("bare /codex opens an action menu; Settings is a persistent SettingsList sc
     assert.ok(tuiSetup.events.some(([type]) => type === "editor"));
     assert.ok(tuiSetup.events.some(([type]) => type === "message"));
 
-    // One settings visit: pick GPT-5.4 Mini, cycle effort, toggle context.
+    // One settings visit in pi-tui form: pick GPT-5.4 Mini, set effort low,
+    // leave permissions Ask, turn Share Pi conversation On, submit.
     const screens = [];
     tuiSetup.selectQueue.push((o) => o === "Settings...", null);
     tuiSetup.settingsScripts.push((panel) => {
       screens.push(panel.render(100).join("\n"));
-      panel.handleInput(ENTER); // Model picker
+      panel.handleInput(DOWN); // Model: GPT-5.4 Mini
+      panel.handleInput(ENTER); // confirm & advance to Reasoning effort
+      panel.handleInput(DOWN); // Reasoning effort: low
+      panel.handleInput(ENTER); // confirm & advance to Permissions
+      panel.handleInput(TAB); // skip Permissions (stay Ask) → Share Pi conversation
+      panel.handleInput("y"); // Share Pi conversation: On
       screens.push(panel.render(100).join("\n"));
-      panel.handleInput(DOWN);
-      panel.handleInput(ENTER); // → GPT-5.4 Mini, back to the list
-      panel.handleInput(DOWN); // Reasoning effort
-      panel.handleInput(ENTER); // default → low
-      panel.handleInput(DOWN); // Permissions
-      panel.handleInput(DOWN); // Share Pi conversation
-      panel.handleInput(ENTER); // off → on
-      screens.push(panel.render(100).join("\n"));
-      panel.handleInput(ESC); // close settings
+      panel.handleInput(CTRL_S); // submit form
     });
     await tuiSetup.command.handler("", tuiSetup.ctx);
 
-    const [initial, modelPicker, afterChanges] = screens;
+    const [initial, afterChanges] = screens;
     assert.match(initial, /Codex settings/);
-    assert.match(initial, /Model\s+Default \(GPT-5\.4\)/);
-    assert.match(initial, /Reasoning effort\s+default/);
-    assert.match(initial, /Permissions\s+Ask/);
-    assert.match(initial, /Share Pi conversation\s+off/);
-    assert.match(modelPicker, /Models reported live by Codex app-server/);
-    assert.match(modelPicker, /GPT-5\.4 Mini/);
-    assert.match(afterChanges, /Model\s+GPT-5\.4 Mini/);
-    assert.match(afterChanges, /Reasoning effort\s+low/);
-    assert.match(afterChanges, /Share Pi conversation\s+on/);
+    assert.match(initial, /Default \(GPT-5\.4\)/);
+    assert.match(initial, /GPT-5\.4 Mini/);
+    assert.match(initial, /Reasoning effort/);
+    assert.match(initial, /Permissions/);
+    assert.match(afterChanges, /Share Pi conversation/);
 
-    // Esc from settings returned to the action menu, whose title reflects it.
+    // Submitting settings returns to the action menu, whose title reflects it.
     const menus = tuiSetup.events.filter(([type]) => type === "select");
     assert.match(
       menus.at(-1)[1],
@@ -577,25 +572,35 @@ const questions = [
   },
 ];
 
-test("toPanelQuestion maps Codex questions onto the shared panel shape", () => {
-  assert.deepEqual(toPanelQuestion(questions[0]), {
+test("toAgentQuestion maps Codex questions onto the shared question shape", () => {
+  assert.deepEqual(toAgentQuestion(questions[0]), {
     id: "db",
     question: "Which database?",
     header: "Database",
     options: [
-      { label: "SQLite", recommended: true, description: "Local file" },
-      { label: "Postgres", recommended: false, description: "Server" },
+      { label: "SQLite (Recommended)", description: "Local file" },
+      { label: "Postgres", description: "Server" },
     ],
-    allowCustom: true,
+    allowOther: true,
+    secret: false,
     warning: undefined,
   });
-  const strict = toPanelQuestion({
+  const strict = toAgentQuestion({
     ...questions[0],
     isOther: false,
     isSecret: true,
   });
-  assert.equal(strict.allowCustom, false);
-  assert.match(strict.warning, /input will be visible/);
+  assert.equal(strict.allowOther, false);
+  assert.equal(strict.secret, true);
+  assert.match(strict.warning, /visible on screen/);
+
+  // Free-text secret questions use native masked input without a redundant warning.
+  const secretText = toAgentQuestion({
+    ...questions[1],
+    isSecret: true,
+  });
+  assert.equal(secretText.secret, true);
+  assert.equal(secretText.warning, undefined);
 });
 
 test("codex tool answers request_user_input from the shared TUI question panel", async () => {
@@ -663,7 +668,7 @@ test("codex tool answers request_user_input via fallback dialogs in RPC mode, ev
     assert.deepEqual(asked[0][1], [
       "SQLite (recommended) — Local file",
       "Postgres — Server",
-      "Other (type custom answer)...",
+      "Type something.",
       "Skip (let Codex decide)",
       "Finish questions",
     ]);

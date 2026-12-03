@@ -2,6 +2,14 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import {
+  buildContextContent,
+  buildContextPreamble,
+  formatBoundedDiffMarkdown,
+  formatDiffBadge,
+  formatTokenCount,
+  truncateForLlm,
+} from "@pi-contrib/pi-agent";
+import {
   CodexAppServerError,
   CodexAppServerSession,
   describeWebSearch,
@@ -9,16 +17,7 @@ import {
   parseUnifiedDiffSummary,
   parseUserInputQuestions,
 } from "../src/app-server-client.ts";
-import {
-  buildContextContent,
-  buildPiContextPreamble,
-  CUSTOM_MESSAGE_TYPE,
-  createCodexExtension,
-  formatBoundedDiffMarkdown,
-  formatDiffBadge,
-  formatTokenCount,
-  truncateForLlm,
-} from "../src/index.ts";
+import { CUSTOM_MESSAGE_TYPE, createCodexExtension } from "../src/index.ts";
 
 const mockServerPath = fileURLToPath(
   new URL("./mock-app-server.mjs", import.meta.url),
@@ -31,7 +30,13 @@ const mockSessionOptions = {
   cancelGraceMs: 1_000,
 };
 
-const KEY = { down: "\x1b[B", enter: "\r", esc: "\x1b" };
+const KEY = {
+  down: "\x1b[B",
+  enter: "\r",
+  esc: "\x1b",
+  tab: "\t",
+  ctrlS: "\x13",
+};
 
 /** Press keys on a custom component (strings) or run a callback with it. */
 async function runScript(component, script) {
@@ -99,16 +104,18 @@ test("truncateForLlm and buildContextContent cap large responses safely", () => 
   assert.ok(Buffer.byteLength(truncated, "utf8") < 60_000);
   assert.match(truncated, /Output truncated/);
 
-  const ctx = buildContextContent(
-    "Review repo",
-    {
+  const ctx = buildContextContent({
+    tagName: "codex_delegation",
+    agentName: "Codex",
+    task: "Review repo",
+    result: {
       text: "Looks good",
       model: "GPT-5.4",
       effort: "high",
       status: "completed",
+      readOnly: true,
     },
-    true,
-  );
+  });
   assert.match(
     ctx,
     /<codex_delegation model="GPT-5\.4" effort="high" status="completed" readOnly="true">/,
@@ -328,10 +335,17 @@ test("extension /codex keeps model & effort sticky across reset and tree rewinds
       /cmdApproval=decline: --literal/,
     );
 
-    // 2. Cycle reasoning effort default → low → medium → high on the
-    //    persistent settings screen; Esc returns to the action menu.
+    // 2. Pick reasoning effort = high in the pi-tui Settings form;
+    //    submitting returns to the action menu.
     queuedChoices.push((opt) => opt === "Settings...", undefined);
-    settingsScripts.push([KEY.down, KEY.enter, KEY.enter, KEY.enter, KEY.esc]);
+    settingsScripts.push([
+      KEY.tab,
+      KEY.down,
+      KEY.down,
+      KEY.down,
+      KEY.enter,
+      KEY.ctrlS,
+    ]);
     const menuCallsBefore = selectCalls.length;
     await registeredCommand.handler("", baseCtx);
     assert.equal(selectCalls.length - menuCallsBefore, 2);
@@ -373,7 +387,7 @@ test("extension /codex keeps model & effort sticky across reset and tree rewinds
 
     // 5. Toggle Read-only via settings: subsequent run enforces readOnly offline sandbox + auto-decline.
     queuedChoices.push((opt) => opt === "Settings...", undefined);
-    settingsScripts.push([KEY.down, KEY.down, KEY.enter, KEY.esc]);
+    settingsScripts.push([KEY.tab, KEY.tab, KEY.down, KEY.enter, KEY.ctrlS]);
     await registeredCommand.handler("", baseCtx);
     assert.match(selectCalls.at(-1).title, / · Read-only · /);
     const selectCountBefore = selectCalls.length;
@@ -445,18 +459,20 @@ test("parseUnifiedDiffSummary, token/diff formatters, and buildContextContent ha
   assert.match(bounded, /```diff/);
   assert.match(bounded, /2 more diff lines/);
 
-  const ctx = buildContextContent(
-    "Fix bug",
-    {
+  const ctx = buildContextContent({
+    tagName: "codex_delegation",
+    agentName: "Codex",
+    task: "Fix bug",
+    result: {
       text: "Fixed.",
       model: "GPT-5.4",
       effort: "high",
       status: "completed",
       diff,
       steeredNotes: ["Focus on src/a.ts"],
+      readOnly: false,
     },
-    false,
-  );
+  });
   assert.match(ctx, /Steering notes: Focus on src\/a\.ts/);
   assert.match(ctx, /Changed files \(\+2 -1\): src\/a\.ts/);
   assert.doesNotMatch(ctx, /@@ -1 \+1,2 @@/);
@@ -568,7 +584,10 @@ test("buildPiContextPreamble renders a bounded, redacted transcript and skips ea
     },
   ];
 
-  const full = buildPiContextPreamble(messages);
+  const full = buildContextPreamble(messages, {
+    excludeToolName: "codex",
+    excludeCustomType: CUSTOM_MESSAGE_TYPE,
+  });
   assert.ok(full);
   assert.match(
     full.text,
@@ -598,19 +617,31 @@ test("buildPiContextPreamble renders a bounded, redacted transcript and skips ea
   assert.equal(full.latestTimestamp, 8);
 
   // Only messages newer than what the warm session already saw.
-  const delta = buildPiContextPreamble(messages, { sinceTimestamp: 7 });
+  const delta = buildContextPreamble(messages, {
+    sinceTimestamp: 7,
+    excludeToolName: "codex",
+    excludeCustomType: CUSTOM_MESSAGE_TYPE,
+  });
   assert.equal(delta?.messageCount, 1);
   assert.match(
     delta?.text ?? "",
     /continues the Pi context shared with you earlier/,
   );
   assert.equal(
-    buildPiContextPreamble(messages, { sinceTimestamp: 8 }),
+    buildContextPreamble(messages, {
+      sinceTimestamp: 8,
+      excludeToolName: "codex",
+      excludeCustomType: CUSTOM_MESSAGE_TYPE,
+    }),
     undefined,
   );
 
   // Newest messages win when the budget is tight.
-  const tight = buildPiContextPreamble(messages, { maxChars: 60 });
+  const tight = buildContextPreamble(messages, {
+    maxChars: 60,
+    excludeToolName: "codex",
+    excludeCustomType: CUSTOM_MESSAGE_TYPE,
+  });
   assert.equal(tight?.messageCount, 1);
   assert.match(tight?.text ?? "", /\[5 earlier messages omitted\]/);
   assert.match(tight?.text ?? "", /Token expiry is wrong/);
@@ -703,7 +734,7 @@ test("the /codex Share Pi conversation setting shares context once per warm thre
 
     // Turn on "Share Pi conversation" in Settings.
     queued.push((o) => o === "Settings...", null);
-    settingsScripts.push([KEY.down, KEY.down, KEY.down, KEY.enter, KEY.esc]);
+    settingsScripts.push([KEY.tab, KEY.tab, KEY.tab, "y", KEY.ctrlS]);
     await command.handler("", ctx);
 
     await command.handler("fix the cache key", ctx);

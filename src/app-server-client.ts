@@ -1,6 +1,36 @@
 import { type ChildProcessWithoutNullStreams, spawn } from "node:child_process";
-import { relative } from "node:path";
 import { createInterface, type Interface } from "node:readline";
+import {
+  AgentError,
+  type DelegationActivity,
+  type DelegationPhase,
+  formatReviewTargetLabel,
+  killChildGroup,
+  type PlanStep,
+  type PlanStepStatus,
+  parseUnifiedDiffSummary,
+  type ReviewTarget,
+  redactSecrets,
+  sanitizeExcerpt,
+  shortenPath,
+  type TokenUsageSummary,
+  type TurnDiffSummary,
+  waitForExit,
+} from "@pi-contrib/pi-agent";
+
+export {
+  type DelegationActivity,
+  type DelegationPhase,
+  formatReviewTargetLabel,
+  type PlanStep,
+  type PlanStepStatus,
+  parseUnifiedDiffSummary,
+  type ReviewTarget,
+  redactSecrets,
+  sanitizeExcerpt,
+  type TokenUsageSummary,
+  type TurnDiffSummary,
+};
 
 const DEFAULT_STARTUP_TIMEOUT_MS = 15_000;
 const DEFAULT_TURN_TIMEOUT_MS = 5 * 60_000;
@@ -9,25 +39,7 @@ const TERM_GRACE_MS = 1_000;
 const KILL_GRACE_MS = 2_000;
 const MAX_MODEL_PAGES = 10;
 export const MAX_OUTPUT_CHARS = 200_000;
-const MAX_DIFF_CHARS = 100_000;
 const STREAM_PREVIEW_CHARS = 1_200;
-
-/** Redact obvious credential shapes while preserving line structure. */
-export function redactSecrets(text: string): string {
-  return text
-    .replace(/sk-[A-Za-z0-9_-]{10,}/g, "sk-<redacted>")
-    .replace(/ya29\.[A-Za-z0-9._-]+/g, "ya29.<redacted>")
-    .replace(/Bearer\s+[A-Za-z0-9._-]+/gi, "Bearer <redacted>")
-    .replace(/oauth[^\s]*token[^\s]*/gi, "<redacted>");
-}
-
-/** Redact obvious credential shapes before showing any upstream text. */
-export function sanitizeExcerpt(message: string, maxLength = 120): string {
-  const oneLine = redactSecrets(message).replace(/\s+/g, " ").trim();
-  return oneLine.length > maxLength
-    ? `${oneLine.slice(0, Math.max(0, maxLength - 3))}...`
-    : oneLine;
-}
 
 function isAuthMessage(message: string): boolean {
   return /authentication required|not logged in|unauthenticated|unauthorized|sign in required|login required|missing.*api.?key/i.test(
@@ -49,34 +61,6 @@ export type CodexModelInfo = {
   isDefault: boolean;
   defaultReasoningEffort?: string;
   supportedReasoningEfforts: CodexReasoningEffortOption[];
-};
-
-export type ReviewTarget =
-  | { type: "uncommittedChanges" }
-  | { type: "baseBranch"; branch: string }
-  | { type: "commit"; sha: string; title?: string | null }
-  | { type: "custom"; instructions: string };
-
-export type PlanStepStatus = "pending" | "inProgress" | "completed";
-
-export type PlanStep = {
-  step: string;
-  status: PlanStepStatus;
-};
-
-export type TurnDiffSummary = {
-  diff: string;
-  files: string[];
-  added: number;
-  removed: number;
-};
-
-export type TokenUsageSummary = {
-  totalTokens: number;
-  inputTokens: number;
-  cachedInputTokens: number;
-  outputTokens: number;
-  reasoningOutputTokens: number;
 };
 
 export type FileUpdateChange = {
@@ -198,28 +182,6 @@ export function parseUserInputQuestions(payload: unknown): CodexQuestion[] {
   return questions;
 }
 
-export type DelegationPhase =
-  | "starting"
-  | "thinking"
-  | "message"
-  | "tool"
-  | "permission"
-  | "question"
-  | "cancelling"
-  | "finished";
-
-export type DelegationActivity = {
-  phase: DelegationPhase;
-  text: string;
-  model?: string;
-  effort?: string;
-  activities: string[];
-  plan: PlanStep[];
-  preview?: string;
-  steerable?: boolean;
-  tokenUsage?: TokenUsageSummary;
-};
-
 export type DelegationResult = {
   text: string;
   status: string;
@@ -276,62 +238,6 @@ export function formatTurnStatus(status: string): string {
   }
 }
 
-export function formatReviewTargetLabel(target: ReviewTarget): string {
-  switch (target.type) {
-    case "uncommittedChanges":
-      return "Code review: uncommitted changes";
-    case "baseBranch":
-      return `Code review: vs ${target.branch}`;
-    case "commit":
-      return target.title
-        ? `Code review: ${target.sha.slice(0, 8)} (${sanitizeExcerpt(target.title, 60)})`
-        : `Code review: commit ${target.sha.slice(0, 8)}`;
-    case "custom":
-      return `Code review: ${sanitizeExcerpt(target.instructions, 80)}`;
-  }
-}
-
-export function parseUnifiedDiffSummary(
-  rawDiff: string,
-): TurnDiffSummary | undefined {
-  const trimmed = rawDiff.trim();
-  if (!trimmed) return undefined;
-  const bounded =
-    rawDiff.length > MAX_DIFF_CHARS
-      ? `${rawDiff.slice(0, MAX_DIFF_CHARS)}\n[diff truncated]`
-      : rawDiff;
-  const fileSet = new Set<string>();
-  let added = 0;
-  let removed = 0;
-
-  for (const line of bounded.split("\n")) {
-    if (line.startsWith("diff --git ")) {
-      const match = /^diff --git a\/(.+?) b\/(.+)$/.exec(line);
-      if (match?.[2]) {
-        fileSet.add(match[2]);
-      }
-      continue;
-    }
-    if (line.startsWith("+++ ")) {
-      const candidate = line.slice(4).trim();
-      if (candidate && candidate !== "/dev/null") {
-        fileSet.add(candidate.replace(/^b\//, ""));
-      }
-      continue;
-    }
-    if (line.startsWith("--- ")) continue;
-    if (line.startsWith("+")) added += 1;
-    else if (line.startsWith("-")) removed += 1;
-  }
-
-  return {
-    diff: bounded,
-    files: [...fileSet],
-    added,
-    removed,
-  };
-}
-
 /** Describe a Codex webSearch item from its query or structured action. */
 export function describeWebSearch(
   item: Record<string, unknown>,
@@ -373,12 +279,6 @@ export function describeWebSearch(
     }
   }
   return undefined;
-}
-
-function shortenPath(filePath: string, cwd: string): string {
-  const rel = relative(cwd, filePath);
-  if (rel && !rel.startsWith("..") && !rel.startsWith("/")) return rel;
-  return filePath;
 }
 
 function summarizeDiffCounts(diff: string | undefined): string | undefined {
@@ -510,13 +410,10 @@ function extractReasoningHeadline(raw: string): string | undefined {
   return sanitizeExcerpt(cleaned, 72);
 }
 
-export class CodexAppServerError extends Error {
-  readonly cancelled: boolean;
-
+export class CodexAppServerError extends AgentError {
   constructor(message: string, options?: { cancelled?: boolean }) {
-    super(message);
+    super(message, options);
     this.name = "CodexAppServerError";
-    this.cancelled = options?.cancelled ?? false;
   }
 }
 
@@ -1177,12 +1074,12 @@ export class CodexAppServerSession {
 
     if (!child || child.exitCode !== null) return;
 
-    this.killChild(child, "SIGTERM");
-    await this.waitForExit(exitPromise, TERM_GRACE_MS);
+    killChildGroup(child, "SIGTERM");
+    await waitForExit(exitPromise, TERM_GRACE_MS);
 
     if (child.exitCode === null) {
-      this.killChild(child, "SIGKILL");
-      await this.waitForExit(exitPromise, KILL_GRACE_MS);
+      killChildGroup(child, "SIGKILL");
+      await waitForExit(exitPromise, KILL_GRACE_MS);
     }
   }
 
@@ -1998,37 +1895,5 @@ export class CodexAppServerSession {
       this.clearTurnWaiter();
       waiter.reject(error);
     }
-  }
-
-  private killChild(
-    child: ChildProcessWithoutNullStreams,
-    signal: NodeJS.Signals,
-  ): void {
-    if (process.platform === "win32") {
-      child.kill();
-      return;
-    }
-    try {
-      if (child.pid === undefined) throw new Error("missing child pid");
-      process.kill(-child.pid, signal);
-    } catch {
-      child.kill(signal);
-    }
-  }
-
-  private async waitForExit(
-    exitPromise: Promise<void> | undefined,
-    timeoutMs: number,
-  ): Promise<void> {
-    if (!exitPromise) return;
-    let timer: NodeJS.Timeout | undefined;
-    await Promise.race([
-      exitPromise,
-      new Promise<void>((resolve) => {
-        timer = setTimeout(resolve, timeoutMs);
-        timer.unref();
-      }),
-    ]);
-    if (timer !== undefined) clearTimeout(timer);
   }
 }
