@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.5.0](https://github.com/pi-contrib/pi-codex/compare/v0.4.0...v0.5.0) (2026-12-03)
+
+
+### Features
+
+* migrate to @pi-contrib/pi-agent and pi-tui 0.2.1 ([#6](https://github.com/pi-contrib/pi-codex/issues/6)) ([e05458a](https://github.com/pi-contrib/pi-codex/commit/e05458a26d4862836bda3d803fe08d6a8644031e))
+
 ## [0.4.0](https://github.com/pi-contrib/pi-codex/compare/v0.3.0...v0.4.0) (2026-11-28)
 
 
