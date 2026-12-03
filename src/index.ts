@@ -430,6 +430,13 @@ export function createCodexExtension(
         ...result,
         modeBadge: isPlan ? "[plan]" : undefined,
         readOnly,
+        ...(isPlan && result.status === "completed" && result.text.trim()
+          ? {
+              planArtifacts: [
+                { kind: "inline" as const, content: result.text },
+              ],
+            }
+          : {}),
       };
     },
     review: {
