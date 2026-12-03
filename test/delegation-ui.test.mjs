@@ -383,7 +383,7 @@ test("bare /codex opens an action menu; Settings uses the pi-tui form panel; RPC
     const menu = tuiSetup.events.find(([type]) => type === "select");
     assert.deepEqual(menu[2], [
       "Delegate task...",
-      "Run code review...",
+      "Commands...",
       "Settings...",
     ]);
     assert.match(menu[1], /^Codex · Ask · idle$/);
@@ -423,7 +423,7 @@ test("bare /codex opens an action menu; Settings uses the pi-tui form panel; RPC
     );
     assert.deepEqual(menus.at(-1)[2], [
       "Delegate task...",
-      "Run code review...",
+      "Commands...",
       "Settings...",
       "Reset session",
     ]);

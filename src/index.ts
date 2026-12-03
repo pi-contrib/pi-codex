@@ -1,4 +1,5 @@
 import {
+  type AgentCommand,
   type AgentQuestion,
   type BaseToolParams,
   collectAgentQuestions,
@@ -17,6 +18,7 @@ import {
   CodexAppServerSession,
   type CodexAppServerSessionOptions,
   type CodexQuestion,
+  type CodexTurnSkillInput,
   formatApprovalDetails,
   formatTurnStatus,
 } from "./app-server-client.ts";
@@ -49,7 +51,18 @@ type CodexState = {
 
 type CodexToolParams = BaseToolParams & {
   effort?: string;
+  mode?: "plan";
 };
+
+type CodexSlashOverride =
+  | { kind: "plan" }
+  | { kind: "skill"; skill: CodexTurnSkillInput };
+
+function isCodexSlashOverride(value: unknown): value is CodexSlashOverride {
+  if (!value || typeof value !== "object") return false;
+  const kind = (value as { kind?: unknown }).kind;
+  return kind === "plan" || kind === "skill";
+}
 
 /** Map a Codex `request_user_input` question onto `@pi-contrib/pi-agent`'s question shape. */
 export function toAgentQuestion(item: CodexQuestion): AgentQuestion {
@@ -170,6 +183,12 @@ export function createCodexExtension(
           "Optional single-turn reasoning effort override (e.g. low, medium, high, xhigh).",
       }),
     ),
+    mode: Type.Optional(
+      Type.Literal("plan", {
+        description:
+          "Optional single-turn collaboration mode ('plan' explores and returns a plan without mutating sticky session state).",
+      }),
+    ),
   };
 
   return createAgentExtension<
@@ -216,6 +235,9 @@ export function createCodexExtension(
             color: "muted",
           });
         }
+        if (args.mode === "plan" && !args.review) {
+          badges.push({ text: "[plan]", color: "muted" });
+        }
         if (args.readOnly || args.review) {
           badges.push({ text: "[read-only]", color: "muted" });
         }
@@ -240,7 +262,7 @@ export function createCodexExtension(
       promptTitle: "Steer Codex:",
       placeholder: "Course-correct active turn...",
     },
-    getInitialPanelMeta(session, state) {
+    getInitialPanelMeta(session, state, slashOverride) {
       const effectiveModel = state.preferredModelId;
       const effectiveEffort = resolveEffectiveEffort(
         session,
@@ -248,14 +270,85 @@ export function createCodexExtension(
         state.preferredEffort,
         undefined,
       );
+      const isPlan =
+        isCodexSlashOverride(slashOverride) && slashOverride.kind === "plan";
       return {
         startingText: "Starting Codex app-server",
         model: session.getModelDisplayName(
           effectiveModel ?? session.getDefaultModelId(),
         ),
         effort: effectiveEffort,
+        modeBadge: isPlan ? "[plan]" : undefined,
         readOnly: state.readOnly,
       };
+    },
+    commands: {
+      getBuiltinCommands({ activeSession }) {
+        // Show /compact in Commands... only when an active thread already has turns,
+        // while keeping it dispatchable inline when idle (`activeSession === undefined`)
+        // so `/codex /compact` notifies instead of sending "/compact" as a prompt.
+        if (activeSession && !activeSession.hasTurns()) {
+          return [];
+        }
+        return [
+          {
+            name: "compact",
+            description: "Compact the active Codex thread history",
+            input: "none",
+            skipContext: true,
+            async run(api) {
+              const current = api.getActiveSession();
+              if (!api.wasSessionActive || !current?.hasTurns()) {
+                api.ctx.ui.notify(
+                  "No active Codex session to compact.",
+                  "info",
+                );
+                return "done";
+              }
+              await current.compactThread(api.ctx.signal);
+              api.ctx.ui.notify("Codex session compacted.", "info");
+              return "done";
+            },
+          },
+        ];
+      },
+      getDiscoveredCommands(session) {
+        const discovered: AgentCommand<CodexAppServerSession, CodexState>[] =
+          [];
+        if (session.supportsPlanCollaborationMode()) {
+          discovered.push({
+            name: "plan",
+            description: "Explore and produce a plan for a task (one-shot)",
+            argumentHint: "<task>",
+            group: "builtin",
+            input: "required",
+            async run(api, args) {
+              await api.runSlashTask(args, {
+                slashOverride: { kind: "plan" } satisfies CodexSlashOverride,
+              });
+            },
+          });
+        }
+        for (const skill of session.getAvailableSkills()) {
+          discovered.push({
+            name: skill.name,
+            prefix: "$",
+            description: skill.description || undefined,
+            argumentHint: "[instructions]",
+            input: "optional",
+            async run(api, args) {
+              const prompt = args ? `$${skill.name} ${args}` : `$${skill.name}`;
+              await api.runSlashTask(prompt, {
+                slashOverride: {
+                  kind: "skill",
+                  skill: { name: skill.name, path: skill.path },
+                } satisfies CodexSlashOverride,
+              });
+            },
+          });
+        }
+        return discovered;
+      },
     },
     delegatePromptTitle: (state) =>
       state.readOnly
@@ -290,6 +383,7 @@ export function createCodexExtension(
       prompt,
       source,
       params,
+      slashOverride,
       ctx,
       signal,
       onActivity,
@@ -306,21 +400,35 @@ export function createCodexExtension(
         state.preferredEffort,
         params?.effort,
       );
+      const override = isCodexSlashOverride(slashOverride)
+        ? slashOverride
+        : undefined;
+      const isPlan =
+        (source === "tool" && params?.mode === "plan") ||
+        override?.kind === "plan";
       const result = await session.runTurn(prompt, {
         model: effectiveModel,
         effort: effectiveEffort,
         readOnly,
+        collaborationMode: isPlan ? "plan" : undefined,
+        skill: override?.kind === "skill" ? override.skill : undefined,
         signal,
         onApproval: (request) =>
           handleApprovalPrompt(request, ctx, signal, readOnly),
         onQuestion: (questions) =>
           collectQuestionAnswers(questions, ctx, signal),
         onActivity: onActivity
-          ? (activity) => onActivity({ ...activity, readOnly })
+          ? (activity) =>
+              onActivity({
+                ...activity,
+                modeBadge: isPlan ? "[plan]" : undefined,
+                readOnly,
+              })
           : undefined,
       });
       return {
         ...result,
+        modeBadge: isPlan ? "[plan]" : undefined,
         readOnly,
       };
     },

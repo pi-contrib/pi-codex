@@ -880,3 +880,142 @@ test("parseUserInputQuestions drops malformed entries", () => {
   assert.equal(questions[0].options[0].label, "(Recommended) Yes");
   assert.deepEqual(parseUserInputQuestions("x"), []);
 });
+
+test("CodexAppServerSession and /codex support skills/list, collaborationMode/list (/plan one-shot), /compact, inline dispatch, and fallback", async () => {
+  // 1. Graceful fallback when collaborationMode/list is unsupported
+  const noCollabSession = new CodexAppServerSession(process.cwd(), {
+    command: process.execPath,
+    args: [mockServerPath, "--no-collab"],
+  });
+  try {
+    await noCollabSession.ensureConnected();
+    assert.equal(noCollabSession.supportsPlanCollaborationMode(), false);
+    assert.deepEqual(
+      noCollabSession.getAvailableSkills().map((s) => [s.name, s.description]),
+      [["deploy-staging", "Deploy branch to staging"]],
+    );
+  } finally {
+    await noCollabSession.close();
+  }
+
+  // 2. End-to-end /codex inline dispatch, one-shot /plan, $skill, /compact, file-path fallback, and completions
+  const handlers = new Map();
+  const sent = [];
+  const notifications = [];
+  let command;
+  let tool;
+  createCodexExtension(mockSessionOptions)({
+    on(event, handler) {
+      handlers.set(event, handler);
+      return () => {};
+    },
+    registerMessageRenderer() {},
+    registerTool(value) {
+      tool = value;
+    },
+    registerCommand(_name, options) {
+      command = options;
+    },
+    sendMessage(message) {
+      sent.push(message);
+    },
+  });
+
+  const ctx = {
+    cwd: process.cwd(),
+    mode: "rpc",
+    hasUI: true,
+    signal: undefined,
+    ui: {
+      notify(msg, level) {
+        notifications.push([level, msg]);
+      },
+      async select(_title, options) {
+        return options[0];
+      },
+      async input() {
+        return undefined;
+      },
+      async editor() {
+        return undefined;
+      },
+    },
+  };
+
+  try {
+    // Inline /codex /compact when idle notifies without spawning an empty thread turn
+    await command.handler("/compact", ctx);
+    assert.deepEqual(notifications.at(-1), [
+      "info",
+      "No active Codex session to compact.",
+    ]);
+    assert.equal(sent.length, 0);
+
+    // Inline /codex /plan runs one-shot collaborationMode="plan"
+    await command.handler("/plan Refactor auth middleware", ctx);
+    assert.equal(sent.length, 1);
+    assert.equal(sent[0].details.mode, "plan");
+    assert.equal(sent[0].details.modeBadge, "[plan]");
+    assert.match(sent[0].details.responseText, /collab=plan/);
+    assert.match(sent[0].details.responseText, /: Refactor auth middleware$/);
+
+    // Follow-up normal turn resets collaborationMode back to "default" automatically!
+    await command.handler("Now implement step 1", ctx);
+    assert.equal(sent.length, 2);
+    assert.equal(sent[1].details.mode, undefined);
+    assert.match(sent[1].details.responseText, /collab=default/);
+
+    // Subsequent normal turn no longer needs collaborationMode override
+    await command.handler("Continue step 2", ctx);
+    assert.equal(sent.length, 3);
+    assert.doesNotMatch(sent[2].details.responseText, /collab=/);
+
+    // Inline $skill sends structured SkillUserInput item
+    await command.handler("$deploy-staging canary", ctx);
+    assert.equal(sent.length, 4);
+    assert.match(
+      sent[3].details.responseText,
+      /skill=deploy-staging:\/repo\/\.agents\/skills\/deploy-staging\/SKILL\.md/,
+    );
+    assert.match(sent[3].details.responseText, /: \$deploy-staging canary$/);
+
+    // Warm /compact compacts the active thread in place
+    await command.handler("/compact", ctx);
+    assert.deepEqual(notifications.at(-1), [
+      "info",
+      "Codex session compacted.",
+    ]);
+
+    // File path like /etc/hosts falls back safely as a verbatim task
+    await command.handler("/etc/hosts check entries", ctx);
+    assert.equal(sent.length, 5);
+    assert.match(sent[4].details.responseText, /compacted=true/);
+    assert.match(sent[4].details.responseText, /: \/etc\/hosts check entries$/);
+
+    // Warm tab-completions cover both / and $ prefixes
+    assert.deepEqual(
+      command.getArgumentCompletions("/")?.map((c) => c.value),
+      ["/review", "/compact", "/plan "],
+    );
+    assert.deepEqual(
+      command.getArgumentCompletions("$")?.map((c) => c.value),
+      ["$deploy-staging "],
+    );
+
+    // Tool mode: "plan" also works one-shot
+    const toolPlan = await tool.execute(
+      "tp-1",
+      { task: "Outline migration", mode: "plan" },
+      undefined,
+      undefined,
+      ctx,
+    );
+    assert.equal(toolPlan.isError, undefined);
+    assert.match(toolPlan.content[0].text, /collab=plan/);
+  } finally {
+    await handlers.get("session_shutdown")?.(
+      { type: "session_shutdown", reason: "quit" },
+      ctx,
+    );
+  }
+});

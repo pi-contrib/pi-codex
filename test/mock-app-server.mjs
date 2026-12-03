@@ -9,6 +9,8 @@ let activeTurnThreadId = null;
 let activeSlowTimer = null;
 let activeSteerResolve = null;
 let activeSteeredNotes = [];
+let experimentalApiEnabled = false;
+const compactedThreads = new Set();
 const pendingServerRequests = new Map();
 
 const page1Models = [
@@ -68,12 +70,16 @@ async function runMockTurn(threadId, turnId, params) {
   activeTurnId = turnId;
   activeTurnThreadId = threadId;
   activeSteeredNotes = [];
-  const text = params?.input?.[0]?.text ?? "";
+  const inputItems = Array.isArray(params?.input) ? params.input : [];
+  const skillInput = inputItems.find((item) => item?.type === "skill");
+  const textInput = inputItems.find((item) => item?.type === "text");
+  const text = textInput?.text ?? "";
   const model = params?.model ?? "gpt-5.4";
   const effort = params?.effort ?? "medium";
   const sandboxType = params?.sandboxPolicy?.type ?? "unknown";
   const networkAccess = String(params?.sandboxPolicy?.networkAccess ?? "unset");
   const reviewer = params?.approvalsReviewer ?? "unset";
+  const collabMode = params?.collaborationMode?.mode;
 
   // Live plan update
   if (text.includes("[with-plan]")) {
@@ -415,7 +421,14 @@ async function runMockTurn(threadId, turnId, params) {
     activeSteeredNotes.length > 0
       ? ` steered=${activeSteeredNotes.join("|")}`
       : "";
-  const reply = `Turn ${turnCount} on ${threadId} (${model}/${effort} sandbox=${sandboxType} net=${networkAccess} reviewer=${reviewer})${approvalSummary}${steerSummary}: ${text}`;
+  const collabSummary = collabMode ? ` collab=${collabMode}` : "";
+  const skillSummary = skillInput
+    ? ` skill=${skillInput.name}:${skillInput.path}`
+    : "";
+  const compactSummary = compactedThreads.has(threadId)
+    ? " compacted=true"
+    : "";
+  const reply = `Turn ${turnCount} on ${threadId} (${model}/${effort} sandbox=${sandboxType} net=${networkAccess} reviewer=${reviewer})${collabSummary}${skillSummary}${compactSummary}${approvalSummary}${steerSummary}: ${text}`;
   const finalId = `final-${turnCount}`;
   const phase = text.includes("[legacy-phase]") ? null : "final_answer";
 
@@ -548,10 +561,90 @@ rl.on("line", (line) => {
   }
 
   if (msg.method === "initialize") {
+    experimentalApiEnabled = Boolean(msg.params?.capabilities?.experimentalApi);
     send({
       jsonrpc: "2.0",
       id: msg.id,
       result: { userAgent: "codex-mock/0.172.0" },
+    });
+    return;
+  }
+
+  if (msg.method === "skills/list") {
+    send({
+      jsonrpc: "2.0",
+      id: msg.id,
+      result: {
+        data: [
+          {
+            cwd: msg.params?.cwds?.[0] ?? process.cwd(),
+            errors: [],
+            skills: [
+              {
+                name: "deploy-staging",
+                path: "/repo/.agents/skills/deploy-staging/SKILL.md",
+                description: "Deploy current branch to staging",
+                interface: { shortDescription: "Deploy branch to staging" },
+                enabled: true,
+                scope: "repo",
+              },
+              {
+                name: "disabled-skill",
+                path: "/repo/.agents/skills/disabled/SKILL.md",
+                description: "Should not appear",
+                enabled: false,
+                scope: "repo",
+              },
+            ],
+          },
+        ],
+      },
+    });
+    return;
+  }
+
+  if (msg.method === "collaborationMode/list") {
+    if (process.argv.includes("--no-collab") || !experimentalApiEnabled) {
+      send({
+        jsonrpc: "2.0",
+        id: msg.id,
+        error: { code: -32601, message: "Method not found" },
+      });
+      return;
+    }
+    send({
+      jsonrpc: "2.0",
+      id: msg.id,
+      result: {
+        data: [
+          {
+            name: "Default",
+            mode: "default",
+            model: null,
+            reasoning_effort: null,
+          },
+          { name: "Plan", mode: "plan", model: null, reasoning_effort: null },
+        ],
+      },
+    });
+    return;
+  }
+
+  if (msg.method === "thread/compact/start") {
+    const tid = msg.params?.threadId;
+    if (!tid || !threads.has(tid)) {
+      send({
+        jsonrpc: "2.0",
+        id: msg.id,
+        error: { code: -32602, message: "Unknown thread" },
+      });
+      return;
+    }
+    compactedThreads.add(tid);
+    send({
+      jsonrpc: "2.0",
+      id: msg.id,
+      result: {},
     });
     return;
   }

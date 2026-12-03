@@ -63,6 +63,18 @@ export type CodexModelInfo = {
   supportedReasoningEfforts: CodexReasoningEffortOption[];
 };
 
+export type CodexSkillInfo = {
+  name: string;
+  path: string;
+  description: string;
+  scope: string;
+};
+
+export type CodexTurnSkillInput = {
+  name: string;
+  path: string;
+};
+
 export type FileUpdateChange = {
   path: string;
   kind?: string | { type?: string; move_path?: string | null };
@@ -188,6 +200,7 @@ export type DelegationResult = {
   model?: string;
   modelId?: string;
   effort?: string;
+  mode?: string;
   activities: string[];
   plan: PlanStep[];
   diff?: TurnDiffSummary;
@@ -211,6 +224,8 @@ export type RunTurnOptions = {
   model?: string;
   effort?: string;
   readOnly?: boolean;
+  collaborationMode?: "plan" | "default";
+  skill?: CodexTurnSkillInput;
   signal?: AbortSignal;
   onApproval: ApprovalHandler;
   onQuestion?: QuestionHandler;
@@ -522,6 +537,10 @@ export class CodexAppServerSession {
   private defaultModelId: string | undefined;
   private defaultEffort: string | undefined;
   private availableModels: CodexModelInfo[] = [];
+  private availableSkills: CodexSkillInfo[] = [];
+  private supportsPlanMode = false;
+  private appliedCollaborationMode: "plan" | "default" = "default";
+  private completedTurnCount = 0;
 
   // Active turn state
   private turnActive = false;
@@ -606,6 +625,18 @@ export class CodexAppServerSession {
     return [...this.availableModels];
   }
 
+  getAvailableSkills(): CodexSkillInfo[] {
+    return [...this.availableSkills];
+  }
+
+  supportsPlanCollaborationMode(): boolean {
+    return this.supportsPlanMode;
+  }
+
+  hasTurns(): boolean {
+    return this.completedTurnCount > 0;
+  }
+
   findModel(modelId: string | undefined): CodexModelInfo | undefined {
     if (!modelId) return undefined;
     return this.availableModels.find(
@@ -650,7 +681,7 @@ export class CodexAppServerSession {
         {
           clientInfo: { name: "pi-codex", version: "0.1.0" },
           capabilities: {
-            experimentalApi: false,
+            experimentalApi: true,
             requestAttestation: false,
           },
         },
@@ -663,6 +694,8 @@ export class CodexAppServerSession {
       this.notify("initialized", {});
 
       await this.loadModels();
+      await this.loadSkills();
+      await this.loadCollaborationModes();
 
       const started = await this.request(
         "thread/start",
@@ -685,6 +718,8 @@ export class CodexAppServerSession {
         );
       }
       this.threadId = result.thread.id;
+      this.appliedCollaborationMode = "default";
+      this.completedTurnCount = 0;
       this.baselineSandboxPolicy = result.sandbox;
       this.defaultModelId =
         result.model ??
@@ -740,16 +775,40 @@ export class CodexAppServerSession {
     this.emit(this.lastPhase, this.lastStatusText);
   }
 
+  async compactThread(signal?: AbortSignal): Promise<void> {
+    if (!this.isActive() || !this.threadId) {
+      throw new CodexAppServerError("No active Codex session to compact.");
+    }
+    if (this.turnActive) {
+      throw new CodexAppServerError("A Codex delegation is already running.");
+    }
+    if (signal?.aborted) {
+      throw new CodexAppServerError("Codex compaction was cancelled.", {
+        cancelled: true,
+      });
+    }
+    const response = await this.request(
+      "thread/compact/start",
+      { threadId: this.threadId },
+      this.turnTimeoutMs,
+    );
+    if (response.error) {
+      throw this.remoteError(response.error);
+    }
+  }
+
   async runTurn(
     task: string,
     options: RunTurnOptions,
   ): Promise<DelegationResult> {
+    const requestedMode = options.collaborationMode;
     return this.executeTurnLifecycle({
       signal: options.signal,
       onApproval: options.onApproval,
       onQuestion: options.onQuestion,
       onActivity: options.onActivity,
       steerable: true,
+      mode: requestedMode === "plan" ? "plan" : undefined,
       start: async () => {
         if (!this.threadId) {
           throw new CodexAppServerError("Codex thread is not initialized.");
@@ -778,18 +837,59 @@ export class CodexAppServerSession {
               excludeSlashTmp: false,
             });
 
+        const input: Array<Record<string, unknown>> = [];
+        if (options.skill) {
+          input.push({
+            type: "skill",
+            name: options.skill.name,
+            path: options.skill.path,
+          });
+        }
+        input.push({
+          type: "text",
+          text: task || (options.skill ? `$${options.skill.name}` : ""),
+        });
+
+        const resolvedModelForMode =
+          effectiveModelId ?? this.defaultModelId ?? "default";
+        let collaborationModePayload: Record<string, unknown> | undefined;
+        if (requestedMode === "plan") {
+          collaborationModePayload = {
+            mode: "plan",
+            settings: {
+              model: resolvedModelForMode,
+              reasoning_effort: effectiveEffort ?? null,
+              developer_instructions: null,
+            },
+          };
+          this.appliedCollaborationMode = "plan";
+        } else if (this.appliedCollaborationMode === "plan") {
+          collaborationModePayload = {
+            mode: "default",
+            settings: {
+              model: resolvedModelForMode,
+              reasoning_effort: effectiveEffort ?? null,
+              developer_instructions: QUESTION_DEVELOPER_INSTRUCTIONS,
+            },
+          };
+          this.appliedCollaborationMode = "default";
+        }
+
         this.emit("thinking", "Thinking");
 
         const started = await this.request(
           "turn/start",
           {
             threadId: this.threadId,
-            input: [{ type: "text", text: task }],
+            input,
             model: effectiveModelId ?? null,
             effort: effectiveEffort ?? null,
             approvalPolicy: "on-request",
             approvalsReviewer: "user",
             sandboxPolicy,
+            ...(collaborationModePayload
+              ? { collaborationMode: collaborationModePayload }
+              : {}),
           },
           this.startupTimeoutMs,
         );
@@ -887,6 +987,7 @@ export class CodexAppServerSession {
     onQuestion?: QuestionHandler;
     onActivity?: ActivityHandler;
     steerable: boolean;
+    mode?: string;
     reviewTarget?: ReviewTarget;
     start: () => Promise<{
       turnId?: string;
@@ -991,6 +1092,9 @@ export class CodexAppServerSession {
       }
 
       this.emit("finished", formatTurnStatus(completedTurn.status));
+      if (!config.reviewTarget) {
+        this.completedTurnCount += 1;
+      }
 
       const rawText =
         this.finalAnswerTexts.length > 0
@@ -1009,6 +1113,7 @@ export class CodexAppServerSession {
         model: this.activeModelLabel,
         modelId,
         effort,
+        mode: config.mode,
         activities: [...this.activities],
         plan: [...this.currentPlan],
         diff: this.currentDiff,
@@ -1069,6 +1174,10 @@ export class CodexAppServerSession {
     this.threadId = undefined;
     this.activeTurnThreadId = undefined;
     this.baselineSandboxPolicy = undefined;
+    this.availableSkills = [];
+    this.supportsPlanMode = false;
+    this.appliedCollaborationMode = "default";
+    this.completedTurnCount = 0;
     this.lines?.close();
     this.lines = undefined;
 
@@ -1128,6 +1237,89 @@ export class CodexAppServerSession {
       if (!cursor) break;
     }
     this.availableModels = [...collected.values()];
+  }
+
+  private async loadSkills(): Promise<void> {
+    try {
+      const response = await this.request(
+        "skills/list",
+        { cwds: [this.cwd] },
+        this.startupTimeoutMs,
+      );
+      if (response.error) {
+        this.availableSkills = [];
+        return;
+      }
+      const entries = (
+        response.result as
+          | {
+              data?: Array<{
+                skills?: Array<{
+                  name?: unknown;
+                  path?: unknown;
+                  description?: unknown;
+                  shortDescription?: unknown;
+                  enabled?: unknown;
+                  scope?: unknown;
+                  interface?: { shortDescription?: unknown } | null;
+                }>;
+              }>;
+            }
+          | undefined
+      )?.data;
+      const seen = new Map<string, CodexSkillInfo>();
+      for (const group of entries ?? []) {
+        for (const raw of group.skills ?? []) {
+          if (raw.enabled === false) continue;
+          const name = typeof raw.name === "string" ? raw.name.trim() : "";
+          const path = typeof raw.path === "string" ? raw.path.trim() : "";
+          if (!name || !path || seen.has(name)) continue;
+          const descRaw =
+            (typeof raw.interface?.shortDescription === "string" &&
+              raw.interface.shortDescription.trim()) ||
+            (typeof raw.shortDescription === "string" &&
+              raw.shortDescription.trim()) ||
+            (typeof raw.description === "string" && raw.description.trim()) ||
+            "";
+          seen.set(name, {
+            name,
+            path,
+            description: descRaw ? sanitizeExcerpt(descRaw, 160) : "",
+            scope: typeof raw.scope === "string" ? raw.scope : "user",
+          });
+        }
+      }
+      this.availableSkills = [...seen.values()];
+    } catch {
+      this.availableSkills = [];
+    }
+  }
+
+  private async loadCollaborationModes(): Promise<void> {
+    try {
+      const response = await this.request(
+        "collaborationMode/list",
+        {},
+        this.startupTimeoutMs,
+      );
+      if (response.error) {
+        this.supportsPlanMode = false;
+        return;
+      }
+      const presets = (
+        response.result as
+          | { data?: Array<{ mode?: unknown; name?: unknown }> }
+          | undefined
+      )?.data;
+      this.supportsPlanMode = (presets ?? []).some(
+        (preset) =>
+          preset.mode === "plan" ||
+          (typeof preset.name === "string" &&
+            preset.name.trim().toLowerCase() === "plan"),
+      );
+    } catch {
+      this.supportsPlanMode = false;
+    }
   }
 
   private createTurnWaiter(): Promise<TurnPayload> {
