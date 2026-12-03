@@ -1,4 +1,7 @@
 import assert from "node:assert/strict";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import {
@@ -684,8 +687,9 @@ test("the /codex Share Pi conversation setting shares context once per warm thre
   const queued = [];
   const settingsScripts = [];
   const theme = { fg: (_c, t) => t, bg: (_c, t) => t, bold: (t) => t };
+  const tempCwd = mkdtempSync(join(tmpdir(), "pi-codex-cmd-"));
   const ctx = {
-    cwd: process.cwd(),
+    cwd: tempCwd,
     mode: "tui",
     hasUI: true,
     signal: undefined,
@@ -921,8 +925,9 @@ test("CodexAppServerSession and /codex support skills/list, collaborationMode/li
     },
   });
 
+  const tempCwd = mkdtempSync(join(tmpdir(), "pi-codex-cmd-"));
   const ctx = {
-    cwd: process.cwd(),
+    cwd: tempCwd,
     mode: "rpc",
     hasUI: true,
     signal: undefined,
@@ -1002,20 +1007,29 @@ test("CodexAppServerSession and /codex support skills/list, collaborationMode/li
       ["$deploy-staging "],
     );
 
-    // Tool mode: "plan" also works one-shot
+    // Tool mode: "plan" also works one-shot (including in readOnly mode)
     const toolPlan = await tool.execute(
       "tp-1",
-      { task: "Outline migration", mode: "plan" },
+      { task: "Outline migration", mode: "plan", readOnly: true },
       undefined,
       undefined,
       ctx,
     );
     assert.equal(toolPlan.isError, undefined);
     assert.match(toolPlan.content[0].text, /collab=plan/);
+    assert.equal(toolPlan.details.planFiles?.length, 1);
+    const planRel = toolPlan.details.planFiles[0];
+    assert.match(
+      planRel,
+      /^\.agents\/plans\/\d{4}-\d{2}-\d{2}-\d{4}-codex-.*\.md$/,
+    );
+    assert.match(readFileSync(join(tempCwd, planRel), "utf8"), /collab=plan/);
+    assert.match(toolPlan.content[0].text, new RegExp(`Plan file: ${planRel}`));
   } finally {
     await handlers.get("session_shutdown")?.(
       { type: "session_shutdown", reason: "quit" },
       ctx,
     );
+    rmSync(tempCwd, { recursive: true, force: true });
   }
 });
