@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.7.0](https://github.com/pi-contrib/pi-codex/compare/v0.6.0...v0.7.0) (2026-12-03)
+
+
+### Features
+
+* save Codex /plan output into .agents/plans/ ([#9](https://github.com/pi-contrib/pi-codex/issues/9)) ([77b6b7c](https://github.com/pi-contrib/pi-codex/commit/77b6b7cf24c0affe5593c8dc042710e955d5b74e))
+
 ## [0.6.0](https://github.com/pi-contrib/pi-codex/compare/v0.5.0...v0.6.0) (2026-12-03)
 
 

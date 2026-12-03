@@ -1,6 +1,6 @@
 {
   "name": "@pi-contrib/pi-codex",
-  "version": "0.6.0",
+  "version": "0.7.0",
   "description": "Delegate tasks and run native code reviews from Pi to OpenAI's Codex CLI (codex) over app-server — live streaming, interactive approvals, mid-turn steering, and shared context",
   "license": "MIT",
   "type": "module",
