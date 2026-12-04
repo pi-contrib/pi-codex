@@ -564,7 +564,7 @@ export function createCodexExtension({
       },
     },
     settings: {
-      fileName: "codex",
+      namespace: "codex",
       filePath: settingsPath,
       serialize: (state) => ({
         model: state.preferredModelId,
