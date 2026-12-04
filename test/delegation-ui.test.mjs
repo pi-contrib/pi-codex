@@ -1,5 +1,9 @@
 import assert from "node:assert/strict";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { test } from "node:test";
+import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import {
   CodexAppServerError,
@@ -16,6 +20,7 @@ const mockServerPath = fileURLToPath(
 );
 const mockSessionOptions = {
   command: process.execPath,
+  settingsPath: false,
   args: [mockServerPath],
   startupTimeoutMs: 5_000,
   turnTimeoutMs: 5_000,
@@ -100,7 +105,7 @@ function setup(mode = "tui", options = mockSessionOptions) {
       },
       custom(factory) {
         events.push(["custom:open"]);
-        return new Promise((resolve) => {
+        return new Promise((resolve, reject) => {
           let component;
           let resolved = false;
           const done = (value) => {
@@ -114,10 +119,12 @@ function setup(mode = "tui", options = mockSessionOptions) {
           events.push(["custom:component", component]);
           if (component.render(100).join("\n").includes("Codex settings")) {
             const script = settingsScripts.shift() ?? ["\x1b"];
-            setTimeout(() => {
-              if (typeof script === "function") script(component);
-              else for (const key of script) component.handleInput(key);
-            }, 0);
+            Promise.resolve()
+              .then(async () => {
+                if (typeof script === "function") await script(component);
+                else for (const key of script) component.handleInput(key);
+              })
+              .catch(reject);
           }
         });
       },
@@ -372,68 +379,125 @@ test("codex tool renders call header with effort, partial progress, and collapse
   assert.match(expanded, /Item line 30/);
 });
 
-test("bare /codex opens an action menu; Settings uses the pi-tui form panel; RPC mode skips ctx.ui.custom", async () => {
-  const DOWN = "\x1b[B";
-  const ENTER = "\r";
-  const TAB = "\t";
-  const CTRL_S = "\x13";
-  const tuiSetup = setup("tui");
-  try {
-    await tuiSetup.command.handler("", tuiSetup.ctx);
-    const menu = tuiSetup.events.find(([type]) => type === "select");
-    assert.deepEqual(menu[2], [
-      "Delegate task...",
-      "Commands...",
-      "Settings...",
-    ]);
-    assert.match(menu[1], /^Codex · Ask · idle$/);
-    assert.ok(tuiSetup.events.some(([type]) => type === "editor"));
-    assert.ok(tuiSetup.events.some(([type]) => type === "message"));
+test("Codex settings apply without spawning for toggles, lazily discover options, and persist across instances", async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "pi-codex-settings-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const settingsPath = join(dir, "codex.json");
+  const options = { ...mockSessionOptions, settingsPath };
+  const tui = setup("tui", options);
+  const connect = t.mock.method(
+    CodexAppServerSession.prototype,
+    "ensureConnected",
+  );
+  t.after(() => tui.lifecycle.get("session_shutdown")());
+  const open = async (script) => {
+    tui.selectQueue.push((o) => o === "Settings...", null);
+    tui.settingsScripts.push(script);
+    await tui.command.handler("", tui.ctx);
+    return tui.events.filter(([type]) => type === "select").at(-1)[1];
+  };
+  assert.match(
+    await open(["\x1b[A", " ", "\x1b"]),
+    /Ask · \+Pi context · idle$/,
+  );
+  assert.equal(connect.mock.callCount(), 0);
+  assert.deepEqual(JSON.parse(readFileSync(settingsPath, "utf8")), {
+    permissions: "ask",
+    shareContext: true,
+  });
 
-    // One settings visit in pi-tui form: pick GPT-5.4 Mini, set effort low,
-    // leave permissions Ask, turn Share Pi conversation On, submit.
-    const screens = [];
-    tuiSetup.selectQueue.push((o) => o === "Settings...", null);
-    tuiSetup.settingsScripts.push((panel) => {
-      screens.push(panel.render(100).join("\n"));
-      panel.handleInput(DOWN); // Model: GPT-5.4 Mini
-      panel.handleInput(ENTER); // confirm & advance to Reasoning effort
-      panel.handleInput(DOWN); // Reasoning effort: low
-      panel.handleInput(ENTER); // confirm & advance to Permissions
-      panel.handleInput(TAB); // skip Permissions (stay Ask) → Share Pi conversation
-      panel.handleInput("y"); // Share Pi conversation: On
-      screens.push(panel.render(100).join("\n"));
-      panel.handleInput(CTRL_S); // submit form
-    });
-    await tuiSetup.command.handler("", tuiSetup.ctx);
+  assert.match(
+    await open(async (panel) => {
+      const screen = () => panel.render(100).join("\n");
+      panel.handleInput("\x1b[B"); // Reasoning effort
+      panel.handleInput("\r");
+      assert.match(screen(), /Connecting to Codex/);
+      for (let i = 0; i < 200 && !screen().includes("Deep reasoning"); i++)
+        await delay(10);
+      assert.match(screen(), /Deep reasoning/);
+      for (const key of ["\x1b[B", "\x1b[B", "\x1b[B", "\r", "\x1b[A", "\r"])
+        panel.handleInput(key);
+      assert.match(screen(), /GPT-5\.4 Mini/);
+      for (const key of "mini") panel.handleInput(key);
+      panel.handleInput("\r");
+      assert.match(screen(), /Reasoning effort\s+Default \(low\)/);
+      panel.handleInput("\x1b");
+    }),
+    /GPT-5\.4 Mini \(low\) · Ask · \+Pi context · active session$/,
+  );
+  assert.equal(connect.mock.callCount(), 1);
+  assert.equal(
+    JSON.parse(readFileSync(settingsPath, "utf8")).model,
+    "gpt-5.4-mini",
+  );
 
-    const [initial, afterChanges] = screens;
-    assert.match(initial, /Codex settings/);
-    assert.match(initial, /Default \(GPT-5\.4\)/);
-    assert.match(initial, /GPT-5\.4 Mini/);
-    assert.match(initial, /Reasoning effort/);
-    assert.match(initial, /Permissions/);
-    assert.match(afterChanges, /Share Pi conversation/);
+  const rpc = setup("rpc", options);
+  t.after(() => rpc.lifecycle.get("session_shutdown")());
+  rpc.selectQueue.push(
+    (o) => o === "Settings...",
+    (o) => o === "Model: gpt-5.4-mini",
+    null, // leave the model unchanged
+    null,
+    null,
+  );
+  await rpc.command.handler("", rpc.ctx);
+  assert.equal(connect.mock.callCount(), 2);
+  assert.ok(
+    rpc.events.some(
+      ([type, title, choices]) =>
+        type === "select" &&
+        title.endsWith("› Model") &&
+        choices.some((o) => o.startsWith("✓ GPT-5.4 Mini")),
+    ),
+  );
+  await rpc.command.handler("Use the saved model", rpc.ctx);
+  assert.match(
+    rpc.events.find(([type]) => type === "message")[1].details.responseText,
+    /gpt-5\.4-mini\/low/,
+  );
+});
 
-    // Submitting settings returns to the action menu, whose title reflects it.
-    const menus = tuiSetup.events.filter(([type]) => type === "select");
-    assert.match(
-      menus.at(-1)[1],
-      /^Codex · GPT-5\.4 Mini \(low\) · Ask · \+Pi context · active session$/,
-    );
-    assert.deepEqual(menus.at(-1)[2], [
-      "Delegate task...",
-      "Commands...",
-      "Settings...",
-      "Reset session",
-    ]);
-  } finally {
-    await tuiSetup.lifecycle.get("session_shutdown")?.(
-      { type: "session_shutdown", reason: "quit" },
-      tuiSetup.ctx,
-    );
-  }
+test("Codex falls back from a stale saved model in delegation and review and warns once", async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "pi-codex-settings-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const settingsPath = join(dir, "codex.json");
+  writeFileSync(settingsPath, JSON.stringify({ model: "gone" }));
+  const { ctx, events, lifecycle, tool } = setup("rpc", {
+    ...mockSessionOptions,
+    settingsPath,
+  });
+  t.after(() => lifecycle.get("session_shutdown")());
+  const review = await tool.execute(
+    "review",
+    { review: { target: "uncommittedChanges" } },
+    undefined,
+    undefined,
+    ctx,
+  );
+  assert.match(review.content[0].text, /model=gpt-5\.4/);
+  const turn = await tool.execute(
+    "turn",
+    { task: "test fallback" },
+    undefined,
+    undefined,
+    ctx,
+  );
+  assert.match(turn.content[0].text, /gpt-5\.4\/medium/);
+  assert.deepEqual(
+    events.filter(
+      ([type, , level]) => type === "notify" && level === "warning",
+    ),
+    [
+      [
+        "notify",
+        'Saved Codex model "gone" is unavailable; using default.',
+        "warning",
+      ],
+    ],
+  );
+});
 
+test("Codex RPC delegation skips ctx.ui.custom", async () => {
   const rpcSetup = setup("rpc");
   try {
     await rpcSetup.command.handler("RPC task", rpcSetup.ctx);
