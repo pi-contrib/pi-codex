@@ -402,8 +402,7 @@ test("Codex settings apply without spawning for toggles, lazily discover options
   );
   assert.equal(connect.mock.callCount(), 0);
   assert.deepEqual(JSON.parse(readFileSync(settingsPath, "utf8")), {
-    permissions: "ask",
-    shareContext: true,
+    codex: { permissions: "ask", shareContext: true },
   });
 
   assert.match(
@@ -427,7 +426,7 @@ test("Codex settings apply without spawning for toggles, lazily discover options
   );
   assert.equal(connect.mock.callCount(), 1);
   assert.equal(
-    JSON.parse(readFileSync(settingsPath, "utf8")).model,
+    JSON.parse(readFileSync(settingsPath, "utf8")).codex.model,
     "gpt-5.4-mini",
   );
 
@@ -461,7 +460,7 @@ test("Codex falls back from a stale saved model in delegation and review and war
   const dir = mkdtempSync(join(tmpdir(), "pi-codex-settings-"));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const settingsPath = join(dir, "codex.json");
-  writeFileSync(settingsPath, JSON.stringify({ model: "gone" }));
+  writeFileSync(settingsPath, JSON.stringify({ codex: { model: "gone" } }));
   const { ctx, events, lifecycle, tool } = setup("rpc", {
     ...mockSessionOptions,
     settingsPath,
