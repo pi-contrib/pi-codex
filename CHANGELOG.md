@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.8.0](https://github.com/pi-contrib/pi-codex/compare/v0.7.0...v0.8.0) (2026-12-04)
+
+
+### Features
+
+* adopt persistent agent settings ([f10971a](https://github.com/pi-contrib/pi-codex/commit/f10971a12cd1f831f1f0213fa138568ebc77ead0))
+
 ## [0.7.0](https://github.com/pi-contrib/pi-codex/compare/v0.6.0...v0.7.0) (2026-12-03)
 
 
