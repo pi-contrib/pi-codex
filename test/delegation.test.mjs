@@ -27,6 +27,7 @@ const mockServerPath = fileURLToPath(
 );
 const mockSessionOptions = {
   command: process.execPath,
+  settingsPath: false,
   args: [mockServerPath],
   startupTimeoutMs: 5_000,
   turnTimeoutMs: 5_000,
@@ -37,8 +38,7 @@ const KEY = {
   down: "\x1b[B",
   enter: "\r",
   esc: "\x1b",
-  tab: "\t",
-  ctrlS: "\x13",
+  up: "\x1b[A",
 };
 
 /** Press keys on a custom component (strings) or run a callback with it. */
@@ -338,16 +338,16 @@ test("extension /codex keeps model & effort sticky across reset and tree rewinds
       /cmdApproval=decline: --literal/,
     );
 
-    // 2. Pick reasoning effort = high in the pi-tui Settings form;
-    //    submitting returns to the action menu.
+    // 2. Pick reasoning effort = high; closing settings returns to the action menu.
     queuedChoices.push((opt) => opt === "Settings...", undefined);
     settingsScripts.push([
-      KEY.tab,
+      KEY.down,
+      KEY.enter,
       KEY.down,
       KEY.down,
       KEY.down,
       KEY.enter,
-      KEY.ctrlS,
+      KEY.esc,
     ]);
     const menuCallsBefore = selectCalls.length;
     await registeredCommand.handler("", baseCtx);
@@ -390,7 +390,7 @@ test("extension /codex keeps model & effort sticky across reset and tree rewinds
 
     // 5. Toggle Read-only via settings: subsequent run enforces readOnly offline sandbox + auto-decline.
     queuedChoices.push((opt) => opt === "Settings...", undefined);
-    settingsScripts.push([KEY.tab, KEY.tab, KEY.down, KEY.enter, KEY.ctrlS]);
+    settingsScripts.push([KEY.down, KEY.down, " ", KEY.esc]);
     await registeredCommand.handler("", baseCtx);
     assert.match(selectCalls.at(-1).title, / · Read-only · /);
     const selectCountBefore = selectCalls.length;
@@ -738,7 +738,7 @@ test("the /codex Share Pi conversation setting shares context once per warm thre
 
     // Turn on "Share Pi conversation" in Settings.
     queued.push((o) => o === "Settings...", null);
-    settingsScripts.push([KEY.tab, KEY.tab, KEY.tab, "y", KEY.ctrlS]);
+    settingsScripts.push([KEY.up, " ", KEY.esc]);
     await command.handler("", ctx);
 
     await command.handler("fix the cache key", ctx);

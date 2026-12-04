@@ -1,6 +1,7 @@
 import {
   type AgentCommand,
   type AgentQuestion,
+  type AgentSettingOption,
   type BaseToolParams,
   collectAgentQuestions,
   createAgentExtension,
@@ -8,8 +9,7 @@ import {
   formatModelBadge,
   type HeaderBadge,
   promptPermissionSelect,
-  question,
-  type SelectOption,
+  type RunTurnRequest,
 } from "@pi-contrib/pi-agent";
 import { Type } from "typebox";
 import {
@@ -46,6 +46,7 @@ type CodexState = {
   readOnly: boolean;
   preferredModelId?: string;
   preferredEffort?: string;
+  warnedUnavailableModel?: string;
   shareContext: boolean;
 };
 
@@ -149,20 +150,48 @@ function resolveEffectiveEffort(
   return modelInfo?.defaultReasoningEffort ?? session.getDefaultEffort();
 }
 
-function buildEffortOptions(session: CodexAppServerSession): SelectOption[] {
+function defaultLabel(name: string | undefined): string {
+  return name ? `Default (${name})` : "Default";
+}
+
+function buildModelOptions(
+  session: CodexAppServerSession,
+): AgentSettingOption[] {
+  return [
+    {
+      value: DEFAULT_VALUE,
+      label: defaultLabel(
+        session.getModelDisplayName(session.getDefaultModelId()),
+      ),
+      description: "Follow Codex CLI's default model",
+    },
+    ...session.getAvailableModels().map((model) => ({
+      value: model.model,
+      label: model.displayName,
+      description: model.model,
+    })),
+  ];
+}
+
+function buildEffortOptions(
+  session: CodexAppServerSession,
+  modelId: string | undefined,
+): AgentSettingOption[] {
+  const selected = session.findModel(modelId ?? session.getDefaultModelId());
   const seen = new Map<string, string | undefined>();
-  for (const model of session.getAvailableModels()) {
+  for (const model of selected ? [selected] : session.getAvailableModels()) {
     for (const option of model.supportedReasoningEfforts) {
       if (!seen.has(option.effort)) {
         seen.set(option.effort, option.description || undefined);
       }
     }
   }
-  const fallback = session.getDefaultEffort();
+  const fallback =
+    selected?.defaultReasoningEffort ?? session.getDefaultEffort();
   return [
     {
       value: DEFAULT_VALUE,
-      label: fallback ? `Default (${fallback})` : "Default",
+      label: defaultLabel(fallback),
       description: "Follow the selected model's default reasoning effort.",
     },
     ...[...seen.entries()].map(([effort, description]) => ({
@@ -173,9 +202,41 @@ function buildEffortOptions(session: CodexAppServerSession): SelectOption[] {
   ];
 }
 
-export function createCodexExtension(
-  sessionOptions: CodexAppServerSessionOptions = {},
-) {
+async function resolveModel({
+  session,
+  state,
+  params,
+  ctx,
+  signal,
+  onActivity,
+}: Pick<
+  RunTurnRequest<CodexAppServerSession, CodexState, CodexToolParams>,
+  "session" | "state" | "params" | "ctx" | "signal" | "onActivity"
+>): Promise<string | undefined> {
+  if (params?.model !== undefined) return params.model;
+  const saved = state.preferredModelId;
+  if (!saved) return undefined;
+  await session.ensureConnected(onActivity, signal);
+  if (session.getAvailableModels().length === 0 || session.findModel(saved))
+    return saved;
+  if (state.warnedUnavailableModel !== saved) {
+    ctx.ui.notify(
+      `Saved Codex model "${saved}" is unavailable; using default.`,
+      "warning",
+    );
+    state.warnedUnavailableModel = saved;
+  }
+  return undefined;
+}
+
+export type CodexExtensionOptions = CodexAppServerSessionOptions & {
+  settingsPath?: string | false;
+};
+
+export function createCodexExtension({
+  settingsPath,
+  ...sessionOptions
+}: CodexExtensionOptions = {}) {
   const extraParameters = {
     effort: Type.Optional(
       Type.String({
@@ -393,7 +454,14 @@ export function createCodexExtension(
           ? (params?.readOnly ?? state.readOnly)
           : state.readOnly;
       const readOnly = requestedReadOnly || !ctx.hasUI;
-      const effectiveModel = params?.model ?? state.preferredModelId;
+      const effectiveModel = await resolveModel({
+        session,
+        state,
+        params,
+        ctx,
+        signal,
+        onActivity,
+      });
       const effectiveEffort = resolveEffectiveEffort(
         session,
         effectiveModel,
@@ -457,8 +525,23 @@ export function createCodexExtension(
           readOnly: true,
         };
       },
-      async runReview({ session, state, target, params, signal, onActivity }) {
-        const effectiveModel = params?.model ?? state.preferredModelId;
+      async runReview({
+        session,
+        state,
+        target,
+        params,
+        ctx,
+        signal,
+        onActivity,
+      }) {
+        const effectiveModel = await resolveModel({
+          session,
+          state,
+          params,
+          ctx,
+          signal,
+          onActivity,
+        });
         const effectiveEffort = resolveEffectiveEffort(
           session,
           effectiveModel,
@@ -481,89 +564,118 @@ export function createCodexExtension(
       },
     },
     settings: {
-      title: "Codex settings",
-      description: "Sticky for this Pi session · defaults for the codex tool",
-      blockedMessage: "Configuring Codex settings",
-      buildFields(session, state) {
-        const models = session.getAvailableModels();
-        const hasModels = models.length > 0;
-        const defaultModelId = session.getDefaultModelId();
-        const effortOptions = buildEffortOptions(session);
-        const hasEfforts = effortOptions.length > 1;
-        return {
-          model: question.select({
-            prompt: "Model",
+      fileName: "codex",
+      filePath: settingsPath,
+      serialize: (state) => ({
+        model: state.preferredModelId,
+        effort: state.preferredEffort,
+        permissions: state.readOnly ? "readOnly" : "ask",
+        shareContext: state.shareContext,
+      }),
+      hydrate(state, data) {
+        if (typeof data.model === "string" && data.model.trim())
+          state.preferredModelId = data.model;
+        if (typeof data.effort === "string" && data.effort.trim())
+          state.preferredEffort = data.effort;
+        if (data.permissions === "ask" || data.permissions === "readOnly")
+          state.readOnly = data.permissions === "readOnly";
+        if (typeof data.shareContext === "boolean")
+          state.shareContext = data.shareContext;
+      },
+      getItems({ state, activeSession, lastKnownSession }) {
+        const known = activeSession ?? lastKnownSession;
+        const defaultModel = known?.getDefaultModelId();
+        const modelId = state.preferredModelId ?? defaultModel;
+        const hasModels = known && known.getAvailableModels().length > 0;
+        return [
+          {
+            kind: "select",
+            id: "model",
+            label: "Model",
             description:
               "Model for Codex turns, as reported live by Codex app-server.",
-            options: hasModels
-              ? models.map((model) => ({
-                  value: model.model,
-                  label:
-                    model.model === defaultModelId
-                      ? `Default (${model.displayName})`
-                      : model.displayName,
-                  description: model.model,
-                }))
-              : [{ value: "", label: "Default" }],
-            default:
-              state.preferredModelId ??
-              defaultModelId ??
-              models[0]?.model ??
-              "",
-            when: () => hasModels,
-          }),
-          effort: question.select({
-            prompt: "Reasoning effort",
+            searchable: true,
+            currentValue: state.preferredModelId
+              ? (known?.getModelDisplayName(modelId) ?? state.preferredModelId)
+              : defaultLabel(known?.getModelDisplayName(defaultModel)),
+            currentOptionValue: state.preferredModelId ?? DEFAULT_VALUE,
+            getCachedOptions: () =>
+              hasModels ? buildModelOptions(known) : undefined,
+            loadOptions: async ({ ensureSession }) =>
+              buildModelOptions(await ensureSession()),
+            onSelect(value, { state, activeSession, lastKnownSession }) {
+              const session = activeSession ?? lastKnownSession;
+              const defaultId = session?.getDefaultModelId();
+              state.preferredModelId =
+                value === DEFAULT_VALUE || value === defaultId
+                  ? undefined
+                  : value;
+              const choices = session?.findModel(
+                state.preferredModelId ?? defaultId,
+              )?.supportedReasoningEfforts;
+              if (
+                choices?.length &&
+                state.preferredEffort &&
+                !choices.some((opt) => opt.effort === state.preferredEffort)
+              ) {
+                state.preferredEffort = undefined;
+              }
+            },
+          },
+          {
+            kind: "select",
+            id: "effort",
+            label: "Reasoning effort",
             description:
-              "How hard Codex reasons per turn. Unsupported levels clamp to the selected model's default.",
-            options: effortOptions,
-            default: state.preferredEffort ?? DEFAULT_VALUE,
-            when: () => hasEfforts,
-          }),
-          permissions: question.select({
-            prompt: "Permissions",
+              "How hard Codex reasons per turn. Available levels depend on the selected model.",
+            searchable: false,
+            currentValue:
+              state.preferredEffort ??
+              defaultLabel(
+                known?.findModel(modelId)?.defaultReasoningEffort ??
+                  known?.getDefaultEffort(),
+              ),
+            currentOptionValue: state.preferredEffort ?? DEFAULT_VALUE,
+            getCachedOptions: () =>
+              hasModels ? buildEffortOptions(known, modelId) : undefined,
+            loadOptions: async ({ ensureSession }) =>
+              buildEffortOptions(await ensureSession(), state.preferredModelId),
+            onSelect(value, { state }) {
+              state.preferredEffort =
+                value === DEFAULT_VALUE ? undefined : value;
+            },
+          },
+          {
+            kind: "cycle",
+            id: "permissions",
+            label: "Permissions",
             description:
-              "Ask shows approval requests in Pi; Read-only uses an offline read-only sandbox and auto-declines approvals.",
+              "Ask shows approval requests; Read-only uses an offline sandbox and auto-declines approvals.",
             options: [
               { value: "ask", label: "Ask" },
               { value: "readOnly", label: "Read-only" },
             ],
-            default: state.readOnly ? "readOnly" : "ask",
-          }),
-          shareContext: question.confirm({
-            prompt: "Share Pi conversation",
+            currentValue: state.readOnly ? "Read-only" : "Ask",
+            onSelect(value, { state }) {
+              state.readOnly = value === "readOnly";
+            },
+          },
+          {
+            kind: "cycle",
+            id: "shareContext",
+            label: "Share Pi conversation",
             description:
-              "Prepend the recent Pi conversation (bounded, redacted) to /codex tasks. The codex tool can override this per call.",
-            yesLabel: "On",
-            noLabel: "Off",
-            default: state.shareContext,
-          }),
-        };
-      },
-      async applyValues({ values, session, state }) {
-        const selectedModel =
-          typeof values.model === "string" && values.model
-            ? values.model
-            : undefined;
-        if (selectedModel) {
-          state.preferredModelId = selectedModel;
-        }
-        const selectedEffort =
-          typeof values.effort === "string" && values.effort !== DEFAULT_VALUE
-            ? values.effort
-            : undefined;
-        const supported =
-          session.findModel(
-            state.preferredModelId ?? session.getDefaultModelId(),
-          )?.supportedReasoningEfforts ?? [];
-        state.preferredEffort =
-          selectedEffort &&
-          (supported.length === 0 ||
-            supported.some((opt) => opt.effort === selectedEffort))
-            ? selectedEffort
-            : undefined;
-        state.readOnly = values.permissions === "readOnly";
-        state.shareContext = Boolean(values.shareContext);
+              "Prepend recent Pi messages (bounded and redacted) to tasks. The codex tool can override this per call.",
+            options: [
+              { value: "off", label: "Off" },
+              { value: "on", label: "On" },
+            ],
+            currentValue: state.shareContext ? "On" : "Off",
+            onSelect(value, { state }) {
+              state.shareContext = value === "on";
+            },
+          },
+        ];
       },
     },
   });
